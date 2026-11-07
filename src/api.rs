@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use chrono::Local;
 use derive_builder::Builder;
-use diffusion_rs_sys::free_sd_audio;
-use diffusion_rs_sys::free_sd_images;
+use diffusion_rs_sys::free_sd_image_generation_result;
+use diffusion_rs_sys::free_sd_video_generation_result;
 use diffusion_rs_sys::free_upscaler_ctx;
 use diffusion_rs_sys::generate_image;
 use diffusion_rs_sys::generate_video;
@@ -36,7 +36,9 @@ use diffusion_rs_sys::sd_get_default_sample_method;
 use diffusion_rs_sys::sd_get_default_scheduler;
 use diffusion_rs_sys::sd_guidance_params_t;
 use diffusion_rs_sys::sd_hires_params_t;
+use diffusion_rs_sys::sd_image_generation_result_t;
 use diffusion_rs_sys::sd_image_preprocess_params_t;
+use diffusion_rs_sys::sd_image_result_t;
 use diffusion_rs_sys::sd_image_t;
 use diffusion_rs_sys::sd_img_gen_params_init;
 use diffusion_rs_sys::sd_img_gen_params_t;
@@ -57,6 +59,7 @@ use diffusion_rs_sys::sd_tiling_params_t;
 use diffusion_rs_sys::sd_type_name;
 use diffusion_rs_sys::sd_vae_format_t;
 use diffusion_rs_sys::sd_vid_gen_params_t;
+use diffusion_rs_sys::sd_video_generation_result_t;
 use diffusion_rs_sys::upscaler_ctx_t;
 use image::ImageBuffer;
 use image::ImageError;
@@ -2881,34 +2884,75 @@ fn final_video_progress(final_frames: Vec<RgbImage>, audio: *const sd_audio_t) -
     }
 }
 
-struct OwnedSdImages {
-    ptr: *mut sd_image_t,
-    len: i32,
+struct OwnedImageGenerationResult {
+    ptr: *mut sd_image_generation_result_t,
 }
 
-impl OwnedSdImages {
-    unsafe fn new(ptr: *mut sd_image_t, len: i32) -> Option<Self> {
-        if ptr.is_null() || len <= 0 {
+impl OwnedImageGenerationResult {
+    fn new(ptr: *mut sd_image_generation_result_t) -> Option<Self> {
+        if ptr.is_null() {
             None
         } else {
-            Some(Self { ptr, len })
+            Some(Self { ptr })
         }
     }
 
-    fn as_slice(&self) -> &[sd_image_t] {
-        unsafe { slice::from_raw_parts(self.ptr, self.len as usize) }
+    fn items(&self) -> &[sd_image_result_t] {
+        unsafe {
+            let result = &*self.ptr;
+            if result.items.is_null() || result.count <= 0 {
+                &[]
+            } else {
+                slice::from_raw_parts(result.items, result.count as usize)
+            }
+        }
     }
 
     fn first(&self) -> Option<sd_image_t> {
-        self.as_slice().first().copied()
+        self.items().first().map(|item| item.image)
     }
 }
 
-impl Drop for OwnedSdImages {
+impl Drop for OwnedImageGenerationResult {
     fn drop(&mut self) {
-        if !self.ptr.is_null() && self.len > 0 {
+        if !self.ptr.is_null() {
             unsafe {
-                free_sd_images(self.ptr, self.len);
+                free_sd_image_generation_result(self.ptr);
+            }
+        }
+    }
+}
+
+struct OwnedVideoGenerationResult {
+    ptr: *mut sd_video_generation_result_t,
+}
+
+impl OwnedVideoGenerationResult {
+    fn new(ptr: *mut sd_video_generation_result_t) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
+    }
+
+    fn frames(&self) -> (*mut sd_image_t, i32) {
+        unsafe {
+            let result = &*self.ptr;
+            (result.frames, result.frame_count)
+        }
+    }
+
+    fn audio(&self) -> *const sd_audio_t {
+        unsafe { (*self.ptr).audio }
+    }
+}
+
+impl Drop for OwnedVideoGenerationResult {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                free_sd_video_generation_result(self.ptr);
             }
         }
     }
@@ -2916,7 +2960,7 @@ impl Drop for OwnedSdImages {
 
 struct GeneratedImage {
     image: sd_image_t,
-    _owner: Option<OwnedSdImages>,
+    _owner: Option<OwnedImageGenerationResult>,
 }
 
 impl GeneratedImage {
@@ -2946,28 +2990,24 @@ unsafe fn upscale(
                 let upscale_factor = 4; // unused for RealESRGAN_x4plus_anime_6B.pth
                 let mut current_owner = None;
                 for _ in 0..upscale_repeats {
-                    let mut images_out = null_mut();
-                    let mut num_images_out = 0;
+                    let mut result_out = null_mut();
                     let success = diffusion_rs_sys::upscale(
                         upscaler_ctx,
                         current_image,
                         upscale_factor,
-                        &mut images_out,
-                        &mut num_images_out,
+                        &mut result_out,
                     );
-                    let owned_images = OwnedSdImages::new(images_out, num_images_out);
-                    let Some(upscaled_image) = owned_images
+                    let owned_result = OwnedImageGenerationResult::new(result_out);
+                    let Some(upscaled_image) = owned_result
                         .as_ref()
-                        .and_then(OwnedSdImages::first)
+                        .filter(|_| success)
+                        .and_then(OwnedImageGenerationResult::first)
                         .filter(|image| !image.data.is_null())
                     else {
                         return Err(DiffusionError::Upscaler);
                     };
-                    if !success {
-                        return Err(DiffusionError::Upscaler);
-                    }
                     current_image = upscaled_image;
-                    current_owner = owned_images;
+                    current_owner = owned_result;
                 }
                 Ok(GeneratedImage {
                     image: current_image,
@@ -3348,15 +3388,9 @@ fn gen_img_maybe_progress(
 
         let params_str = owned_native_string(sd_img_gen_params_to_str(&sd_img_gen_params))?;
 
-        let mut images_out = null_mut();
-        let mut num_images_out = 0;
-        let success = generate_image(
-            sd_ctx,
-            &sd_img_gen_params,
-            &mut images_out,
-            &mut num_images_out,
-        );
-        let generated_images = OwnedSdImages::new(images_out, num_images_out);
+        let mut result_out: *mut sd_image_generation_result_t = null_mut();
+        let success = generate_image(sd_ctx, &sd_img_gen_params, &mut result_out);
+        let generated_images = OwnedImageGenerationResult::new(result_out);
         let ret = {
             if !success {
                 if model_config.cancel_state.mode() != GenerationCancelMode::Reset {
@@ -3370,10 +3404,10 @@ fn gen_img_maybe_progress(
                 }
                 return Err(DiffusionError::Forward);
             };
-            let image_slices = generated_images.as_slice();
+            let image_slices = generated_images.items();
             let completed_images = image_slices
                 .iter()
-                .take_while(|img| !img.data.is_null())
+                .take_while(|item| !item.image.data.is_null())
                 .count();
             if completed_images == 0 {
                 return Err(
@@ -3390,8 +3424,8 @@ fn gen_img_maybe_progress(
                 return Err(DiffusionError::Forward);
             }
             if ext_sender.is_some() {
-                for img in image_slices.iter().take(completed_images) {
-                    match upscale(model_config.upscale_repeats, upscaler_ctx, *img) {
+                for item in image_slices.iter().take(completed_images) {
+                    match upscale(model_config.upscale_repeats, upscaler_ctx, item.image) {
                         Ok(upscaled) => {
                             let _ = image_from_sd_image(upscaled.as_image()).and_then(|img| {
                                 ext_sender
@@ -3407,8 +3441,8 @@ fn gen_img_maybe_progress(
                     }
                 }
             } else {
-                for (img, path) in image_slices.iter().take(completed_images).zip(files) {
-                    match upscale(model_config.upscale_repeats, upscaler_ctx, *img) {
+                for (item, path) in image_slices.iter().take(completed_images).zip(files) {
+                    match upscale(model_config.upscale_repeats, upscaler_ctx, item.image) {
                         Ok(upscaled) => save_img(upscaled.as_image(), &path, Some(&params_str))?,
                         Err(err) => {
                             return Err(err);
@@ -3686,7 +3720,6 @@ fn gen_video_maybe_progress(
             cache.scm_mask = scm_mask.as_ptr();
         }
 
-        let mut num_frames_out = 0;
         let mut hires_custom_sigmas = config.hires_params.1.custom_sigmas.clone();
         let hires = make_hires_params(
             config.hires_params.0,
@@ -3737,37 +3770,27 @@ fn gen_video_maybe_progress(
             image_preprocess: sd_image_preprocess_params_t {
                 rules: image_preprocess.as_optional_ptr(),
             },
+            ref_image_args: c"".as_ptr(),
         };
 
-        let mut frames_out: *mut sd_image_t = null_mut();
-        let mut audio_out: *mut sd_audio_t = null_mut();
-        let mut fps_out: i32 = 0;
-        let success = generate_video(
-            sd_ctx,
-            &sd_vid_gen_params,
-            &mut frames_out,
-            &mut num_frames_out,
-            &mut audio_out,
-            &mut fps_out,
-        );
-        let ret = {
-            if !success || frames_out.is_null() {
-                if model_config.cancel_state.mode() != GenerationCancelMode::Reset {
-                    return Err(DiffusionError::Cancelled);
-                }
-                return Err(DiffusionError::Forward);
+        let mut result_out: *mut sd_video_generation_result_t = null_mut();
+        let success = generate_video(sd_ctx, &sd_vid_gen_params, &mut result_out);
+        let generated_video = OwnedVideoGenerationResult::new(result_out);
+        let Some(generated_video) = generated_video.as_ref().filter(|_| success) else {
+            if model_config.cancel_state.mode() != GenerationCancelMode::Reset {
+                return Err(DiffusionError::Cancelled);
             }
-            let final_frames = images_from_sd_frames(frames_out, num_frames_out);
-            if let Some(sender) = ext_sender.as_ref() {
-                let _ = sender.send(final_video_progress(final_frames, audio_out));
-            }
-            Ok(())
+            return Err(DiffusionError::Forward);
         };
-        if !audio_out.is_null() {
-            free_sd_audio(audio_out);
+        let (frames_out, num_frames_out) = generated_video.frames();
+        if frames_out.is_null() {
+            return Err(DiffusionError::Forward);
         }
-        free_sd_images(frames_out, num_frames_out);
-        ret
+        let final_frames = images_from_sd_frames(frames_out, num_frames_out);
+        if let Some(sender) = ext_sender.as_ref() {
+            let _ = sender.send(final_video_progress(final_frames, generated_video.audio()));
+        }
+        Ok(())
     }
 }
 
