@@ -14,7 +14,6 @@ use crate::{
         SDXS512DreamShaperWeight, SSD1BWeight, TwinFlowZImageTurboExpWeight, ZImageTurboWeight,
     },
 };
-use diffusion_rs_sys::scheduler_t;
 use hf_hub::api::sync::ApiError;
 
 use crate::{api::ConfigBuilder, util::download_file_hf_hub};
@@ -158,7 +157,11 @@ fn flux_1_clip_vae(
         .vae(vae_path)
         .clip_l(clip_l_path)
         .vae_tiling(true);
-    config.cfg_scale(1.0_f32).steps(steps).height(1024).width(1024);
+    config
+        .cfg_scale(1.0_f32)
+        .steps(steps)
+        .height(1024)
+        .width(1024);
 
     Ok((config, model_config))
 }
@@ -343,7 +346,7 @@ pub fn nitro_sd_realism(sd_type: NitroSDRealismWeight) -> Result<ConfigsBuilder,
     model_config
         .model(model_path)
         .timestep_shift(250)
-        .scheduler(scheduler_t::SGM_UNIFORM_SCHEDULER);
+        .scheduler(Scheduler::SGM_UNIFORM_SCHEDULER);
     config.cfg_scale(1.0_f32).steps(1).height(1024).width(1024);
     Ok((config, model_config))
 }
@@ -369,7 +372,7 @@ pub fn nitro_sd_vibrant(sd_type: NitroSDVibrantWeight) -> Result<ConfigsBuilder,
     model_config
         .model(model_path)
         .timestep_shift(500)
-        .scheduler(scheduler_t::SGM_UNIFORM_SCHEDULER);
+        .scheduler(Scheduler::SGM_UNIFORM_SCHEDULER);
     config.cfg_scale(1.0_f32).steps(1).height(1024).width(1024);
     Ok((config, model_config))
 }
@@ -395,7 +398,7 @@ pub fn diff_instruct_star(sd_type: DiffInstructStarWeight) -> Result<ConfigsBuil
     model_config
         .model(model_path)
         .timestep_shift(400)
-        .scheduler(scheduler_t::SGM_UNIFORM_SCHEDULER);
+        .scheduler(Scheduler::SGM_UNIFORM_SCHEDULER);
     config.cfg_scale(1.0_f32).steps(1).height(1024).width(1024);
     Ok((config, model_config))
 }
@@ -1547,6 +1550,3 @@ pub fn hi_dream_o1_image() -> Result<ConfigsBuilder, ApiError> {
 
     Ok((config, model_config))
 }
-
-
-

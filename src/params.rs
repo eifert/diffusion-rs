@@ -35,10 +35,9 @@ impl TryFrom<SampleParamsJson> for SampleParams {
     fn try_from(p: SampleParamsJson) -> Result<Self, Self::Error> {
         let mut b = SampleParamsBuilder::default();
         if let Some(v) = p.sampling_method {
-            b.sampling_method(
-                crate::api::sampler_from_name(&v)
-                    .ok_or_else(|| ConfigBuilderError::ValidationError(format!("unknown sampling_method '{v}'")))?,
-            );
+            b.sampling_method(crate::api::sampler_from_name(&v).ok_or_else(|| {
+                ConfigBuilderError::ValidationError(format!("unknown sampling_method '{v}'"))
+            })?);
         }
         if let Some(v) = p.steps {
             b.steps(v);
@@ -47,10 +46,9 @@ impl TryFrom<SampleParamsJson> for SampleParams {
             b.eta(v);
         }
         if let Some(v) = p.scheduler {
-            b.scheduler(
-                crate::api::scheduler_from_name(&v)
-                    .ok_or_else(|| ConfigBuilderError::ValidationError(format!("unknown scheduler '{v}'")))?,
-            );
+            b.scheduler(crate::api::scheduler_from_name(&v).ok_or_else(|| {
+                ConfigBuilderError::ValidationError(format!("unknown scheduler '{v}'"))
+            })?);
         }
         if let Some(v) = p.sigmas {
             b.sigmas(v);

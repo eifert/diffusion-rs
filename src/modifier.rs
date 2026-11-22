@@ -393,13 +393,13 @@ mod tests {
     where
         F: FnOnce(ConfigsBuilder) -> Result<ConfigsBuilder, ApiError> + 'static,
     {
-        let (mut config, mut model_config) = PresetBuilder::default()
+        let (config, mut model_config) = PresetBuilder::default()
             .preset(preset)
             .prompt(prompt)
             .with_modifier(m)
             .build()
             .unwrap();
-        gen_img(&mut config, &mut model_config).unwrap();
+        gen_img(&config, &mut model_config).unwrap();
     }
 
     #[ignore]
@@ -589,5 +589,3 @@ mod tests {
         );
     }
 }
-
-

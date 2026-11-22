@@ -28,13 +28,24 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let diffusion_root = out.join("stable-diffusion.cpp/");
 
-    sync_tree(Path::new("./stable-diffusion.cpp"), &diffusion_root)
-        .unwrap_or_else(|e| panic!("Failed to sync stable-diffusion sources into {}: {}", diffusion_root.display(), e));
+    sync_tree(Path::new("./stable-diffusion.cpp"), &diffusion_root).unwrap_or_else(|e| {
+        panic!(
+            "Failed to sync stable-diffusion sources into {}: {}",
+            diffusion_root.display(),
+            e
+        )
+    });
 
     // Bindgen
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")
+        // Parse as C++ so bindgen emits the mangled `#[link_name]` for the
+        // internal enum helpers in src/core/option_types.h, which are compiled
+        // with C++ linkage (that header has no `extern "C"`).
+        .clang_arg("-x")
+        .clang_arg("c++")
         .clang_arg("-I./stable-diffusion.cpp")
+        .clang_arg("-I./stable-diffusion.cpp/include")
         .clang_arg("-I./stable-diffusion.cpp/ggml/include")
         .rustified_non_exhaustive_enum(".*")
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
@@ -65,7 +76,8 @@ fn main() {
             // (_CrtDbgReport, _calloc_dbg, _malloc_dbg, _free_dbg) that the final
             // link never pulls in. Keep the Debug build type (so -O0 -g and no
             // NDEBUG) but swap the runtime library back to the release CRT.
-            let debug_flags = "-O0 -g -Xclang -gcodeview -D_DLL -D_MT -Xclang --dependent-lib=msvcrt";
+            let debug_flags =
+                "-O0 -g -Xclang -gcodeview -D_DLL -D_MT -Xclang --dependent-lib=msvcrt";
             config.define("CMAKE_C_FLAGS_DEBUG", debug_flags);
             config.define("CMAKE_CXX_FLAGS_DEBUG", debug_flags);
         } else {
@@ -74,7 +86,6 @@ fn main() {
         config.define("CMAKE_C_COMPILER", "cl.exe");
         config.define("CMAKE_CXX_COMPILER", "cl.exe");
         config.define("CMAKE_CXX_FLAGS", "'/bigobj'");
-
     }
     config
         .profile(if debug { "Debug" } else { "Release" })
@@ -170,7 +181,8 @@ fn main() {
         println!("cargo:rustc-link-search={}", hip_lib_path.display());
 
         config.define("SD_HIPBLAS", "ON");
-        if let Ok::<std::string::String, std::env::VarError>(target) = env::var("GFX_NAME").or_else(|_| Ok("gfx1100".to_string()))
+        if let Ok::<std::string::String, std::env::VarError>(target) =
+            env::var("GFX_NAME").or_else(|_| Ok("gfx1100".to_string()))
         //default to gfx1100 if GFX_NAME is not set
         {
             config.define("AMDGPU_TARGETS", &target);
@@ -292,8 +304,8 @@ fn add_link_search_path(dir: &Path) -> std::io::Result<()> {
 /// Mirror `src` into `dst` preserving mtimes of unchanged files.
 /// - New/changed files are copied with their source mtime.
 /// - Files removed from `src` are deleted from `dst` (except build dirs).
-/// This lets CMake/Ninja perform incremental rebuilds: unchanged files keep
-/// their original timestamps, so only edited sources are recompiled.
+///   This lets CMake/Ninja perform incremental rebuilds: unchanged files keep
+///   their original timestamps, so only edited sources are recompiled.
 fn sync_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     const SKIP_DIRS: &[&str] = &[".git", "build", "CMakeFiles", "examples", "tests", "docs"];
 

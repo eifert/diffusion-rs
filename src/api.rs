@@ -6,9 +6,7 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::path::PathBuf;
-use std::ptr::null;
 use std::ptr::null_mut;
-use std::slice;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Sender;
@@ -16,64 +14,51 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use chrono::Local;
 use derive_builder::Builder;
-use diffusion_rs_sys::free_sd_image_generation_result;
-use diffusion_rs_sys::free_sd_video_generation_result;
-use diffusion_rs_sys::free_upscaler_ctx;
-use diffusion_rs_sys::generate_image;
-use diffusion_rs_sys::generate_video;
-use diffusion_rs_sys::new_upscaler_ctx;
 use diffusion_rs_sys::sd_audio_t;
 use diffusion_rs_sys::sd_cache_mode_t;
-use diffusion_rs_sys::sd_cache_params_t;
 use diffusion_rs_sys::sd_cancel_generation;
 use diffusion_rs_sys::sd_cancel_mode_t;
-use diffusion_rs_sys::sd_ctx_params_init;
-use diffusion_rs_sys::sd_ctx_params_t;
+use diffusion_rs_sys::sd_ctx_create;
+use diffusion_rs_sys::sd_ctx_free;
 use diffusion_rs_sys::sd_ctx_supports_image_generation;
 use diffusion_rs_sys::sd_ctx_supports_video_generation;
 use diffusion_rs_sys::sd_embedding_t;
-use diffusion_rs_sys::sd_get_default_sample_method;
-use diffusion_rs_sys::sd_get_default_scheduler;
-use diffusion_rs_sys::sd_guidance_params_t;
-use diffusion_rs_sys::sd_hires_params_t;
-use diffusion_rs_sys::sd_image_generation_result_t;
-use diffusion_rs_sys::sd_image_preprocess_params_t;
-use diffusion_rs_sys::sd_image_result_t;
-use diffusion_rs_sys::sd_image_t;
-use diffusion_rs_sys::sd_img_gen_params_init;
-use diffusion_rs_sys::sd_img_gen_params_t;
-use diffusion_rs_sys::sd_img_gen_params_to_str;
+use diffusion_rs_sys::sd_generate_image;
+use diffusion_rs_sys::sd_generate_video;
 use diffusion_rs_sys::sd_log_level_t;
+use diffusion_rs_sys::sd_lora_apply_mode_name;
 use diffusion_rs_sys::sd_lora_t;
-use diffusion_rs_sys::sd_pm_params_t;
-use diffusion_rs_sys::sd_pulid_params_t;
-use diffusion_rs_sys::sd_ref_video_t;
+use diffusion_rs_sys::sd_prediction_name;
+use diffusion_rs_sys::sd_rng_type_name;
 use diffusion_rs_sys::sd_sample_method_name;
-use diffusion_rs_sys::sd_sample_params_t;
 use diffusion_rs_sys::sd_scheduler_name;
 use diffusion_rs_sys::sd_set_log_callback;
 use diffusion_rs_sys::sd_set_preview_callback;
 use diffusion_rs_sys::sd_set_progress_callback;
-use diffusion_rs_sys::sd_slg_params_t;
-use diffusion_rs_sys::sd_tiling_params_t;
+use diffusion_rs_sys::sd_tensor_t;
 use diffusion_rs_sys::sd_type_name;
+use diffusion_rs_sys::sd_upscale;
+use diffusion_rs_sys::sd_upscaler_create;
+use diffusion_rs_sys::sd_upscaler_free;
 use diffusion_rs_sys::sd_vae_format_t;
-use diffusion_rs_sys::sd_vid_gen_params_t;
-use diffusion_rs_sys::sd_video_generation_result_t;
-use diffusion_rs_sys::upscaler_ctx_t;
-use image::ImageBuffer;
+use diffusion_rs_sys::sd_video_t;
 use image::ImageError;
 use image::RgbImage;
-use libc::free as libc_free;
 use little_exif::exif_tag::ExifTag;
 use little_exif::metadata::Metadata;
 use thiserror::Error;
 use walkdir::DirEntry;
 use walkdir::WalkDir;
 
-use diffusion_rs_sys::free_sd_ctx;
-use diffusion_rs_sys::new_sd_ctx;
 use diffusion_rs_sys::sd_ctx_t;
+
+mod native;
+
+use native::Opt;
+use native::SdResult as NativeResult;
+use native::Tensor;
+use native::TensorView;
+use native::status_error;
 
 /// Specify the range function
 pub use diffusion_rs_sys::rng_type_t as RngFunction;
@@ -391,6 +376,66 @@ pub fn scheduler_names() -> &'static [String] {
     })
 }
 
+/// Wire name accepted by `hires.upscaler`.
+///
+/// The bound `sd_hires_upscaler_name()` helper returns display names, while the
+/// option parser expects these snake_case wire names.
+fn upscaler_wire_name(upscaler: Upscaler) -> &'static str {
+    const NAMES: [&str; Upscaler::SD_HIRES_UPSCALER_COUNT as usize] = [
+        "none",
+        "latent",
+        "latent_nearest",
+        "latent_nearest_exact",
+        "latent_antialiased",
+        "latent_bicubic",
+        "latent_bicubic_antialiased",
+        "lanczos",
+        "nearest",
+        "model",
+    ];
+    NAMES.get(upscaler as usize).copied().unwrap_or("none")
+}
+
+/// Wire name accepted by `vae_format`.
+fn vae_format_wire_name(format: sd_vae_format_t) -> Option<&'static str> {
+    match format {
+        sd_vae_format_t::SD_VAE_FORMAT_AUTO => Some("auto"),
+        sd_vae_format_t::SD_VAE_FORMAT_FLUX => Some("flux"),
+        sd_vae_format_t::SD_VAE_FORMAT_SD3 => Some("sd3"),
+        sd_vae_format_t::SD_VAE_FORMAT_FLUX2 => Some("flux2"),
+        sd_vae_format_t::SD_VAE_FORMAT_WAN => Some("wan"),
+        _ => None,
+    }
+}
+
+/// Wire name accepted by `cache.mode`.
+fn cache_mode_wire_name(mode: sd_cache_mode_t) -> Option<&'static str> {
+    match mode {
+        sd_cache_mode_t::SD_CACHE_DISABLED => Some("disabled"),
+        sd_cache_mode_t::SD_CACHE_EASYCACHE => Some("easycache"),
+        sd_cache_mode_t::SD_CACHE_UCACHE => Some("ucache"),
+        sd_cache_mode_t::SD_CACHE_DBCACHE => Some("dbcache"),
+        sd_cache_mode_t::SD_CACHE_TAYLORSEER => Some("taylorseer"),
+        sd_cache_mode_t::SD_CACHE_CACHE_DIT => Some("cache_dit"),
+        sd_cache_mode_t::SD_CACHE_SPECTRUM => Some("spectrum"),
+        _ => None,
+    }
+}
+
+/// Wire name accepted by the preview registration call.
+fn preview_mode_wire_name(mode: PreviewType) -> &'static str {
+    match mode {
+        PreviewType::PREVIEW_PROJ => "proj",
+        PreviewType::PREVIEW_TAE => "tae",
+        PreviewType::PREVIEW_VAE => "vae",
+        _ => "none",
+    }
+}
+
+fn cstring(value: &str) -> CString {
+    CString::new(value).expect("string values never contain NUL bytes")
+}
+
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 /// Cancellation mode for an active generation.
@@ -442,7 +487,7 @@ impl GenerationCancelState {
             return;
         }
         unsafe {
-            free_sd_ctx(ctx);
+            sd_ctx_free(ctx);
         }
     }
 
@@ -616,6 +661,12 @@ pub enum DiffusionError {
     NativeString,
     #[error(transparent)]
     Utf8(#[from] std::ffi::IntoStringError),
+    #[error("stable-diffusion.cpp returned {status:?} while trying to {context}: {detail}")]
+    Native {
+        status: diffusion_rs_sys::sd_status_t,
+        context: String,
+        detail: String,
+    },
 }
 
 #[repr(i32)]
@@ -851,8 +902,8 @@ pub enum ScmPolicy {
     Dynamic,
 }
 
-/// Sampling parameters shared by image and video generation, mirroring
-/// `sd_sample_params_t` from stable-diffusion.cpp.
+/// Sampling parameters shared by image and video generation. They map onto the
+/// `sample.*` / `high_noise_sample.*` option keys.
 #[derive(Builder, Debug, Clone)]
 #[builder(
     setter(into, strip_option),
@@ -910,12 +961,12 @@ pub struct SampleParams {
 
 impl SampleParamsBuilder {
     fn validate(&self) -> Result<(), ConfigBuilderError> {
-        if let Some(steps) = self.steps {
-            if steps <= 0 {
-                return Err(ConfigBuilderError::ValidationError(
-                    "steps must be greater than 0".to_owned(),
-                ));
-            }
+        if let Some(steps) = self.steps
+            && steps <= 0
+        {
+            return Err(ConfigBuilderError::ValidationError(
+                "steps must be greater than 0".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -952,6 +1003,123 @@ pub struct HiresParams {
     /// Custom sigma values for the highres pass
     #[builder(default = "Default::default()")]
     custom_sigmas: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct CacheParams {
+    mode: sd_cache_mode_t,
+    reuse_threshold: f32,
+    start_percent: f32,
+    end_percent: f32,
+    error_decay_rate: f32,
+    use_relative_threshold: bool,
+    reset_error_on_compute: bool,
+    fn_compute_blocks: i32,
+    bn_compute_blocks: i32,
+    residual_diff_threshold: f32,
+    max_warmup_steps: i32,
+    max_cached_steps: i32,
+    max_continuous_cached_steps: i32,
+    taylorseer_n_derivatives: i32,
+    taylorseer_skip_interval: i32,
+    scm_policy_dynamic: bool,
+    spectrum_w: f32,
+    spectrum_m: i32,
+    spectrum_lam: f32,
+    spectrum_window_size: i32,
+    spectrum_flex_window: f32,
+    spectrum_warmup_steps: i32,
+    spectrum_stop_percent: f32,
+}
+
+impl Default for CacheParams {
+    fn default() -> Self {
+        Self {
+            mode: sd_cache_mode_t::SD_CACHE_DISABLED,
+            reuse_threshold: 1.0,
+            start_percent: 0.15,
+            end_percent: 0.95,
+            error_decay_rate: 1.0,
+            use_relative_threshold: true,
+            reset_error_on_compute: true,
+            fn_compute_blocks: 8,
+            bn_compute_blocks: 0,
+            residual_diff_threshold: 0.08,
+            max_warmup_steps: 8,
+            max_cached_steps: -1,
+            max_continuous_cached_steps: -1,
+            taylorseer_n_derivatives: 1,
+            taylorseer_skip_interval: 1,
+            scm_policy_dynamic: true,
+            spectrum_w: 0.4,
+            spectrum_m: 3,
+            spectrum_lam: 1.0,
+            spectrum_window_size: 2,
+            spectrum_flex_window: 0.5,
+            spectrum_warmup_steps: 4,
+            spectrum_stop_percent: 0.9,
+        }
+    }
+}
+
+fn apply_cache_params(
+    opt: &Opt,
+    cache: &CacheParams,
+    scm_mask: Option<&CLibString>,
+) -> Result<(), DiffusionError> {
+    if let Some(mode) = cache_mode_wire_name(cache.mode) {
+        opt.set_str("cache.mode", &cstring(mode))?;
+    }
+    if let Some(scm_mask) = scm_mask {
+        opt.set_str("cache.scm_mask", scm_mask.as_c_str())?;
+    }
+    opt.set_float("cache.reuse_threshold", cache.reuse_threshold as f64)?;
+    opt.set_float("cache.start_percent", cache.start_percent as f64)?;
+    opt.set_float("cache.end_percent", cache.end_percent as f64)?;
+    opt.set_float("cache.error_decay_rate", cache.error_decay_rate as f64)?;
+    opt.set_bool("cache.use_relative_threshold", cache.use_relative_threshold)?;
+    opt.set_bool("cache.reset_error_on_compute", cache.reset_error_on_compute)?;
+    opt.set_int("cache.fn_compute_blocks", cache.fn_compute_blocks as i64)?;
+    opt.set_int("cache.bn_compute_blocks", cache.bn_compute_blocks as i64)?;
+    opt.set_float(
+        "cache.residual_diff_threshold",
+        cache.residual_diff_threshold as f64,
+    )?;
+    opt.set_int("cache.max_warmup_steps", cache.max_warmup_steps as i64)?;
+    opt.set_int("cache.max_cached_steps", cache.max_cached_steps as i64)?;
+    opt.set_int(
+        "cache.max_continuous_cached_steps",
+        cache.max_continuous_cached_steps as i64,
+    )?;
+    opt.set_int(
+        "cache.taylorseer_n_derivatives",
+        cache.taylorseer_n_derivatives as i64,
+    )?;
+    opt.set_int(
+        "cache.taylorseer_skip_interval",
+        cache.taylorseer_skip_interval as i64,
+    )?;
+    opt.set_bool("cache.scm_policy_dynamic", cache.scm_policy_dynamic)?;
+    opt.set_float("cache.spectrum_w", cache.spectrum_w as f64)?;
+    opt.set_int("cache.spectrum_m", cache.spectrum_m as i64)?;
+    opt.set_float("cache.spectrum_lam", cache.spectrum_lam as f64)?;
+    opt.set_int(
+        "cache.spectrum_window_size",
+        cache.spectrum_window_size as i64,
+    )?;
+    opt.set_float(
+        "cache.spectrum_flex_window",
+        cache.spectrum_flex_window as f64,
+    )?;
+    opt.set_int(
+        "cache.spectrum_warmup_steps",
+        cache.spectrum_warmup_steps as i64,
+    )?;
+    opt.set_float(
+        "cache.spectrum_stop_percent",
+        cache.spectrum_stop_percent as f64,
+    )?;
+    Ok(())
 }
 
 /// Config struct for a specific diffusion model
@@ -1217,7 +1385,7 @@ pub struct ModelConfig {
     circular_y: bool,
 
     #[builder(default = "None", private)]
-    upscaler_ctx: Option<*mut upscaler_ctx_t>,
+    upscaler_ctx: Option<*mut diffusion_rs_sys::sd_upscaler_t>,
 
     #[builder(default = "None", private)]
     diffusion_ctx: Option<*mut sd_ctx_t>,
@@ -1419,124 +1587,181 @@ impl ModelConfig {
         }
     }
 
-    unsafe fn upscaler_ctx(&mut self) -> Result<Option<*mut upscaler_ctx_t>, DiffusionError> {
-        unsafe {
-            if self.upscale_model.is_none() || self.upscale_repeats == 0 {
-                Ok(None)
-            } else {
-                if self.upscaler_ctx.is_none() {
-                    let upscaler = new_upscaler_ctx(
-                        self.upscale_model.as_ref().unwrap().as_ptr(),
-                        self.diffusion_conv_direct,
-                        self.n_threads,
-                        self.upscale_tile_size,
-                        self.backend.as_optional_ptr(),
-                        self.params_backend.as_optional_ptr(),
-                    );
-                    if upscaler.is_null() {
-                        return Err(DiffusionError::Upscaler);
-                    }
-                    self.upscaler_ctx = Some(upscaler);
-                }
-                Ok(self.upscaler_ctx)
-            }
+    unsafe fn upscaler_ctx(
+        &mut self,
+    ) -> Result<Option<*mut diffusion_rs_sys::sd_upscaler_t>, DiffusionError> {
+        if self.upscale_model.is_none() || self.upscale_repeats == 0 {
+            return Ok(None);
         }
+        if self.upscaler_ctx.is_none() {
+            let model = self.upscale_model.as_ref().expect("checked above");
+            let opt = Opt::upscaler()?;
+            opt.set_str("model_path", model.as_c_str())?;
+            opt.set_int("tile_size", self.upscale_tile_size as i64)?;
+            opt.set_bool("conv_direct", self.diffusion_conv_direct)?;
+            opt.set_int("n_threads", self.n_threads as i64)?;
+            set_optional_string(&opt, "backend", &self.backend)?;
+            set_optional_string(&opt, "params_backend", &self.params_backend)?;
+
+            let mut upscaler = null_mut();
+            let status = unsafe { sd_upscaler_create(opt.raw(), &mut upscaler) };
+            if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+                return Err(status_error(status, "create upscaler"));
+            }
+            if upscaler.is_null() {
+                return Err(DiffusionError::Upscaler);
+            }
+            self.upscaler_ctx = Some(upscaler);
+        }
+        Ok(self.upscaler_ctx)
+    }
+
+    fn ctx_opt(&self) -> Result<Opt, DiffusionError> {
+        let runtime_assignments: Vec<&str> = [
+            (self.clip_on_cpu, "te=cpu"),
+            (self.vae_on_cpu, "vae=cpu"),
+            (self.control_net_cpu, "controlnet=cpu"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, assignment)| enabled.then_some(assignment))
+        .collect();
+        let params_assignments: Vec<&str> = self
+            .offload_params_to_cpu
+            .then_some("*=cpu")
+            .into_iter()
+            .collect();
+        let backend = prepend_backend_assignment(&self.backend, &runtime_assignments);
+        let params_backend = prepend_backend_assignment(&self.params_backend, &params_assignments);
+        let max_vram = if self.max_vram_spec.is_empty() {
+            CLibString::from(self.max_vram.to_string())
+        } else {
+            self.max_vram_spec.clone()
+        };
+        let compatibility_model_args = [
+            format!("chroma_use_dit_mask={}", !self.chroma_disable_dit_mask),
+            format!("chroma_use_t5_mask={}", self.chroma_enable_t5_mask),
+            format!("chroma_t5_mask_pad={}", self.chroma_t5_mask_pad),
+            format!(
+                "qwen_image_zero_cond_t={}",
+                self.use_qwen_image_zero_cond_true
+            ),
+        ];
+        let model_args = append_key_value_args(&compatibility_model_args, &self.model_args);
+
+        let opt = Opt::ctx()?;
+        set_optional_path(&opt, "model_path", &self.model)?;
+        set_optional_path(&opt, "diffusion_model_path", &self.diffusion_model)?;
+        set_optional_path(
+            &opt,
+            "high_noise_diffusion_model_path",
+            &self.high_noise_diffusion_model,
+        )?;
+        set_optional_path(
+            &opt,
+            "uncond_diffusion_model_path",
+            &self.uncond_diffusion_model,
+        )?;
+        set_optional_path(&opt, "llm_path", &self.llm)?;
+        set_optional_path(&opt, "llm_vision_path", &self.llm_vision)?;
+        set_optional_path(&opt, "clip_l_path", &self.clip_l)?;
+        set_optional_path(&opt, "clip_g_path", &self.clip_g)?;
+        set_optional_path(&opt, "clip_vision_path", &self.clip_vision)?;
+        set_optional_path(&opt, "t5xxl_path", &self.t5xxl)?;
+        set_optional_path(&opt, "vae_path", &self.vae)?;
+        set_optional_path(&opt, "audio_vae_path", &self.audio_vae)?;
+        set_optional_path(&opt, "taesd_path", &self.taesd)?;
+        set_optional_path(&opt, "control_net_path", &self.control_net)?;
+        set_optional_path(
+            &opt,
+            "embeddings_connectors_path",
+            &self.embeddings_connectors,
+        )?;
+        set_optional_path(&opt, "photo_maker_path", &self.photo_maker)?;
+        set_optional_path(&opt, "pulid_weights_path", &self.pulid_weights)?;
+        set_optional_string(&opt, "tensor_type_rules", &self.tensor_type_rules)?;
+        opt.set_int("n_threads", self.n_threads as i64)?;
+        if self.weight_type != WeightType::SD_TYPE_COUNT {
+            let name = weight_type_name(self.weight_type).ok_or(DiffusionError::Forward)?;
+            opt.set_str("wtype", &cstring(name))?;
+        }
+        let rng =
+            native_name(unsafe { sd_rng_type_name(self.rng) }).ok_or(DiffusionError::Forward)?;
+        opt.set_str("rng_type", &cstring(&rng))?;
+        if self.sampler_rng_type != RngFunction::RNG_TYPE_COUNT {
+            let name = native_name(unsafe { sd_rng_type_name(self.sampler_rng_type) })
+                .ok_or(DiffusionError::Forward)?;
+            opt.set_str("sampler_rng_type", &cstring(&name))?;
+        }
+        if self.prediction != Prediction::PREDICTION_COUNT {
+            let name = native_name(unsafe { sd_prediction_name(self.prediction) })
+                .ok_or(DiffusionError::Forward)?;
+            opt.set_str("prediction", &cstring(&name))?;
+        }
+        let lora_mode = native_name(unsafe { sd_lora_apply_mode_name(self.lora_apply_mode) })
+            .ok_or(DiffusionError::Forward)?;
+        opt.set_str("lora_apply_mode", &cstring(&lora_mode))?;
+        opt.set_bool("enable_mmap", self.enable_mmap)?;
+        opt.set_bool("flash_attn", self.flash_attention)?;
+        opt.set_bool("diffusion_flash_attn", self.diffusion_flash_attention)?;
+        opt.set_bool("tae_preview_only", self.taesd_preview_only)?;
+        opt.set_bool("diffusion_conv_direct", self.diffusion_conv_direct)?;
+        opt.set_bool("vae_conv_direct", self.vae_conv_direct)?;
+        opt.set_bool("force_sdxl_vae_conv_scale", self.force_sdxl_vae_conv_scale)?;
+        if let Some(vae_format) = vae_format_wire_name(self.vae_format)
+            && self.vae_format != sd_vae_format_t::SD_VAE_FORMAT_AUTO
+        {
+            opt.set_str("vae_format", &cstring(vae_format))?;
+        }
+        opt.set_str("max_vram", max_vram.as_c_str())?;
+        // Upstream replaced stream_layers with automatic layer streaming under
+        // max_vram; disable_prefetch only turns off the async next-segment
+        // prefetch. Keep the old builder flag working as an on/off switch.
+        opt.set_bool("disable_prefetch", !self.stream_layers)?;
+        opt.set_bool("eager_load", self.eager_load)?;
+        set_optional_string(&opt, "backend", &backend)?;
+        set_optional_string(&opt, "params_backend", &params_backend)?;
+        set_optional_string(&opt, "split_mode", &self.split_mode)?;
+        opt.set_bool("auto_fit", self.auto_fit)?;
+        set_optional_string(&opt, "rpc_servers", &self.rpc_servers)?;
+        opt.set_str("model_args", model_args.as_c_str())?;
+        set_optional_string(&opt, "tokenizer", &self.tokenizer)?;
+        if !self.embeddings.2.is_empty() {
+            opt.set_embeddings("embeddings", &self.embeddings.2)?;
+        }
+        Ok(opt)
     }
 
     unsafe fn diffusion_ctx(&mut self) -> Result<*mut sd_ctx_t, DiffusionError> {
-        unsafe {
-            if self.diffusion_ctx.is_none() {
-                let runtime_assignments: Vec<&str> = [
-                    (self.clip_on_cpu, "te=cpu"),
-                    (self.vae_on_cpu, "vae=cpu"),
-                    (self.control_net_cpu, "controlnet=cpu"),
-                ]
-                .into_iter()
-                .filter_map(|(enabled, assignment)| enabled.then_some(assignment))
-                .collect();
-                let params_assignments: Vec<&str> = self
-                    .offload_params_to_cpu
-                    .then_some("*=cpu")
-                    .into_iter()
-                    .collect();
-                let backend = prepend_backend_assignment(&self.backend, &runtime_assignments);
-                let params_backend =
-                    prepend_backend_assignment(&self.params_backend, &params_assignments);
-                let max_vram = if self.max_vram_spec.is_empty() {
-                    CLibString::from(self.max_vram.to_string())
+        if self.diffusion_ctx.is_none() {
+            let opt = self.ctx_opt()?;
+            let mut ctx = null_mut();
+            let status = unsafe { sd_ctx_create(opt.raw(), &mut ctx) };
+            if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK || ctx.is_null() {
+                return Err(if status == diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+                    DiffusionError::ContextInit
                 } else {
-                    self.max_vram_spec.clone()
-                };
-                let compatibility_model_args = [
-                    format!("chroma_use_dit_mask={}", !self.chroma_disable_dit_mask),
-                    format!("chroma_use_t5_mask={}", self.chroma_enable_t5_mask),
-                    format!("chroma_t5_mask_pad={}", self.chroma_t5_mask_pad),
-                    format!(
-                        "qwen_image_zero_cond_t={}",
-                        self.use_qwen_image_zero_cond_true
-                    ),
-                ];
-                let model_args = append_key_value_args(&compatibility_model_args, &self.model_args);
-                let mut sd_ctx_params: sd_ctx_params_t = std::mem::zeroed();
-                sd_ctx_params_init(&mut sd_ctx_params);
-                sd_ctx_params.model_path = self.model.as_ptr();
-                sd_ctx_params.llm_path = self.llm.as_ptr();
-                sd_ctx_params.llm_vision_path = self.llm_vision.as_ptr();
-                sd_ctx_params.clip_l_path = self.clip_l.as_ptr();
-                sd_ctx_params.clip_g_path = self.clip_g.as_ptr();
-                sd_ctx_params.clip_vision_path = self.clip_vision.as_ptr();
-                sd_ctx_params.high_noise_diffusion_model_path =
-                    self.high_noise_diffusion_model.as_ptr();
-                sd_ctx_params.t5xxl_path = self.t5xxl.as_ptr();
-                sd_ctx_params.diffusion_model_path = self.diffusion_model.as_ptr();
-                sd_ctx_params.uncond_diffusion_model_path = self.uncond_diffusion_model.as_ptr();
-                sd_ctx_params.embeddings_connectors_path = self.embeddings_connectors.as_ptr();
-                sd_ctx_params.vae_path = self.vae.as_ptr();
-                sd_ctx_params.audio_vae_path = self.audio_vae.as_ptr();
-                sd_ctx_params.taesd_path = self.taesd.as_ptr();
-                sd_ctx_params.control_net_path = self.control_net.as_ptr();
-                sd_ctx_params.embeddings = self.embeddings.2.as_ptr();
-                sd_ctx_params.embedding_count = self.embeddings.1.len() as u32;
-                sd_ctx_params.photo_maker_path = self.photo_maker.as_ptr();
-                sd_ctx_params.pulid_weights_path = self.pulid_weights.as_ptr();
-                sd_ctx_params.tensor_type_rules = self.tensor_type_rules.as_optional_ptr();
-                sd_ctx_params.n_threads = self.n_threads;
-                sd_ctx_params.wtype = self.weight_type;
-                sd_ctx_params.rng_type = self.rng;
-                sd_ctx_params.sampler_rng_type = self.sampler_rng_type;
-                sd_ctx_params.prediction = self.prediction;
-                sd_ctx_params.lora_apply_mode = self.lora_apply_mode;
-                sd_ctx_params.enable_mmap = self.enable_mmap;
-                sd_ctx_params.flash_attn = self.flash_attention;
-                sd_ctx_params.diffusion_flash_attn = self.diffusion_flash_attention;
-                sd_ctx_params.tae_preview_only = self.taesd_preview_only;
-                sd_ctx_params.diffusion_conv_direct = self.diffusion_conv_direct;
-                sd_ctx_params.vae_conv_direct = self.vae_conv_direct;
-                sd_ctx_params.force_sdxl_vae_conv_scale = self.force_sdxl_vae_conv_scale;
-                sd_ctx_params.vae_format = self.vae_format;
-                sd_ctx_params.max_vram = max_vram.as_optional_ptr();
-                // Upstream replaced stream_layers with automatic layer streaming under
-                // max_vram; disable_prefetch only turns off the async next-segment
-                // prefetch. Keep the old builder flag working as an on/off switch.
-                sd_ctx_params.disable_prefetch = !self.stream_layers;
-                sd_ctx_params.eager_load = self.eager_load;
-                sd_ctx_params.backend = backend.as_optional_ptr();
-                sd_ctx_params.params_backend = params_backend.as_optional_ptr();
-                sd_ctx_params.split_mode = self.split_mode.as_optional_ptr();
-                sd_ctx_params.auto_fit = self.auto_fit;
-                sd_ctx_params.rpc_servers = self.rpc_servers.as_optional_ptr();
-                sd_ctx_params.model_args = model_args.as_ptr();
-                sd_ctx_params.tokenizer = self.tokenizer.as_optional_ptr();
-                let ctx = new_sd_ctx(&sd_ctx_params);
-                if ctx.is_null() {
-                    return Err(DiffusionError::ContextInit);
-                }
-                self.cancel_state.attach(ctx);
-                self.diffusion_ctx = Some(ctx);
+                    status_error(status, "create context")
+                });
             }
-            Ok(self.diffusion_ctx.unwrap())
+            self.cancel_state.attach(ctx);
+            self.diffusion_ctx = Some(ctx);
         }
+        Ok(self.diffusion_ctx.expect("context initialized"))
     }
+}
+
+fn set_optional_string(opt: &Opt, key: &str, value: &CLibString) -> Result<(), DiffusionError> {
+    if !value.is_empty() {
+        opt.set_str(key, value.as_c_str())?;
+    }
+    Ok(())
+}
+
+fn set_optional_path(opt: &Opt, key: &str, value: &CLibPath) -> Result<(), DiffusionError> {
+    if !value.is_empty() {
+        opt.set_str(key, value.as_c_str())?;
+    }
+    Ok(())
 }
 
 impl Drop for ModelConfig {
@@ -1548,7 +1773,7 @@ impl Drop for ModelConfig {
             }
 
             if let Some(upscaler_ctx) = self.upscaler_ctx.filter(|ctx| !ctx.is_null()) {
-                free_upscaler_ctx(upscaler_ctx);
+                sd_upscaler_free(upscaler_ctx);
             }
         }
     }
@@ -1643,6 +1868,10 @@ impl From<&ModelConfig> for ModelConfigBuilder {
     }
 }
 
+/// Default number of editable layers for Qwen Image Layered models, matching the
+/// stable-diffusion.cpp `ImageConfig` default.
+const DEFAULT_QWEN_IMAGE_LAYERS: i32 = 3;
+
 #[derive(Builder, Debug)]
 #[builder(setter(into, strip_option), build_fn(validate = "Self::validate"))]
 /// Config struct common to all diffusion methods
@@ -1736,7 +1965,7 @@ pub struct Config {
     batch_count: i32,
 
     /// Number of editable layers emitted by Qwen Image Layered models.
-    #[builder(default = "3")]
+    #[builder(default = "DEFAULT_QWEN_IMAGE_LAYERS")]
     qwen_image_layers: i32,
 
     /// Ignore last layers of CLIP network; 1 ignores none, 2 ignores one layer (default: -1)
@@ -1759,7 +1988,7 @@ pub struct Config {
     image_preprocess: CLibString,
 
     #[builder(default = "Self::cache_init()", private)]
-    cache: (sd_cache_params_t, Option<CLibString>),
+    cache: (CacheParams, Option<CLibString>),
 }
 
 #[derive(Builder, Debug, Clone)]
@@ -1866,7 +2095,7 @@ pub struct VideoConfig {
     image_preprocess: CLibString,
 
     #[builder(default = "ConfigBuilder::cache_init()", private)]
-    cache: (sd_cache_params_t, Option<CLibString>),
+    cache: (CacheParams, Option<CLibString>),
 }
 
 impl ConfigBuilder {
@@ -1889,36 +2118,8 @@ impl ConfigBuilder {
         }
     }
 
-    fn cache_init() -> (sd_cache_params_t, Option<CLibString>) {
-        (
-            sd_cache_params_t {
-                mode: sd_cache_mode_t::SD_CACHE_DISABLED,
-                reuse_threshold: 1.0,
-                start_percent: 0.15,
-                end_percent: 0.95,
-                error_decay_rate: 1.0,
-                use_relative_threshold: true,
-                reset_error_on_compute: true,
-                Fn_compute_blocks: 8,
-                Bn_compute_blocks: 0,
-                residual_diff_threshold: 0.08,
-                max_warmup_steps: 8,
-                max_cached_steps: -1,
-                max_continuous_cached_steps: -1,
-                taylorseer_n_derivatives: 1,
-                taylorseer_skip_interval: 1,
-                scm_mask: null(),
-                scm_policy_dynamic: true,
-                spectrum_w: 0.4,
-                spectrum_m: 3,
-                spectrum_lam: 1.0,
-                spectrum_window_size: 2,
-                spectrum_flex_window: 0.5,
-                spectrum_warmup_steps: 4,
-                spectrum_stop_percent: 0.9,
-            },
-            None,
-        )
+    fn cache_init() -> (CacheParams, Option<CLibString>) {
+        (CacheParams::default(), None)
     }
 
     pub fn no_caching(&mut self) -> &mut Self {
@@ -1982,8 +2183,8 @@ impl ConfigBuilder {
     pub fn db_cache_caching(&mut self, params: DbCacheParams) -> &mut Self {
         let (mut cache, _) = Self::cache_init();
         cache.mode = sd_cache_mode_t::SD_CACHE_DBCACHE;
-        cache.Fn_compute_blocks = params.fn_blocks;
-        cache.Bn_compute_blocks = params.bn_blocks;
+        cache.fn_compute_blocks = params.fn_blocks;
+        cache.bn_compute_blocks = params.bn_blocks;
         cache.residual_diff_threshold = params.threshold;
         cache.max_warmup_steps = params.warmup;
         cache.max_cached_steps = params.max_cached_steps;
@@ -2109,11 +2310,7 @@ impl VideoConfigBuilder {
     }
 
     fn validate_video_frames(&self) -> Result<(), ConfigBuilderError> {
-        if self
-            .video_frames
-            .as_ref()
-            .map_or(true, |frames| *frames > 0)
-        {
+        if self.video_frames.as_ref().is_none_or(|frames| *frames > 0) {
             Ok(())
         } else {
             Err(ConfigBuilderError::ValidationError(
@@ -2393,8 +2590,8 @@ impl VideoConfigBuilder {
     pub fn db_cache_caching(&mut self, params: DbCacheParams) -> &mut Self {
         let (mut cache, _) = ConfigBuilder::cache_init();
         cache.mode = sd_cache_mode_t::SD_CACHE_DBCACHE;
-        cache.Fn_compute_blocks = params.fn_blocks;
-        cache.Bn_compute_blocks = params.bn_blocks;
+        cache.fn_compute_blocks = params.fn_blocks;
+        cache.bn_compute_blocks = params.bn_blocks;
         cache.residual_diff_threshold = params.threshold;
         cache.max_warmup_steps = params.warmup;
         cache.max_cached_steps = params.max_cached_steps;
@@ -2513,20 +2710,16 @@ impl CLibString {
         self.0.as_ptr()
     }
 
+    fn as_c_str(&self) -> &CStr {
+        self.0.as_c_str()
+    }
+
     fn is_empty(&self) -> bool {
         self.0.as_bytes().is_empty()
     }
 
     fn to_string_lossy(&self) -> String {
         self.0.to_string_lossy().into_owned()
-    }
-
-    fn as_optional_ptr(&self) -> *const c_char {
-        if self.0.as_bytes().is_empty() {
-            null()
-        } else {
-            self.as_ptr()
-        }
     }
 }
 
@@ -2582,6 +2775,14 @@ struct CLibPath(CString);
 impl CLibPath {
     fn as_ptr(&self) -> *const c_char {
         self.0.as_ptr()
+    }
+
+    fn as_c_str(&self) -> &CStr {
+        self.0.as_c_str()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.as_bytes().is_empty()
     }
 }
 
@@ -2644,381 +2845,227 @@ fn load_rgb_image(source: &InputImage) -> Result<RgbImage, DiffusionError> {
     }
 }
 
-/// Prepare reference images for the C API by loading them and converting to sd_image_t.
-/// Returns a tuple of (Vec<sd_image_t>, Vec<Vec<u8>>) where the second element
-/// holds the pixel data to keep it alive for the lifetime of the sd_image_t pointers.
-fn prepare_ref_images(
-    ref_images: &[InputImage],
-) -> Result<(Vec<sd_image_t>, Vec<Vec<u8>>), DiffusionError> {
-    let mut ref_image_list = Vec::new();
-    let mut ref_pixel_storage = Vec::new();
-    for ref_image in ref_images {
-        let img = load_rgb_image(ref_image)?;
-        let (width, height) = img.dimensions();
-        let image_data = img.into_raw();
-
-        ref_pixel_storage.push(image_data);
-        let storage_ref = ref_pixel_storage.last_mut().unwrap();
-        ref_image_list.push(sd_image_t {
-            width,
-            height,
-            channel: 3,
-            data: storage_ref.as_mut_ptr(),
-        });
-    }
-    Ok((ref_image_list, ref_pixel_storage))
-}
-
-fn native_audio(audio: &AudioBuffer) -> sd_audio_t {
-    let sample_count = if audio.channels == 0 {
-        0
+fn key_with_prefix(prefix: &str, suffix: &str) -> String {
+    if prefix.is_empty() {
+        suffix.to_owned()
     } else {
-        audio.samples.len() / audio.channels as usize
-    };
-    sd_audio_t {
-        sample_rate: audio.sample_rate,
-        channels: audio.channels,
-        sample_count: sample_count as u64,
-        data: if audio.samples.is_empty() {
-            null_mut()
+        format!("{prefix}.{suffix}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sample_params(
+    opt: &Opt,
+    params: &SampleParams,
+    prefix: &str,
+    extra_args: &CLibString,
+    shifted_timestep: i32,
+    flow_shift: f32,
+    fallback_scheduler: Scheduler,
+    high_noise: bool,
+) -> Result<(), DiffusionError> {
+    if params.sampling_method != SampleMethod::SAMPLE_METHOD_COUNT {
+        let name = sampler_name(params.sampling_method).ok_or(DiffusionError::Forward)?;
+        opt.set_str(&key_with_prefix(prefix, "method"), &cstring(name))?;
+    }
+    opt.set_int(&key_with_prefix(prefix, "steps"), params.steps as i64)?;
+    opt.set_float(&key_with_prefix(prefix, "eta"), params.eta as f64)?;
+    if !high_noise {
+        let scheduler = if params.scheduler != Scheduler::SCHEDULER_COUNT {
+            Some(params.scheduler)
+        } else if fallback_scheduler != Scheduler::SCHEDULER_COUNT {
+            Some(fallback_scheduler)
         } else {
-            audio.samples.as_ptr().cast_mut()
-        },
-    }
-}
-
-fn prepare_ref_videos(
-    videos: &[Video],
-) -> Result<(Vec<sd_ref_video_t>, Vec<Vec<sd_image_t>>, Vec<Vec<Vec<u8>>>), DiffusionError> {
-    let mut frame_views_storage = Vec::with_capacity(videos.len());
-    let mut pixel_storage = Vec::with_capacity(videos.len());
-    let mut native_videos = Vec::with_capacity(videos.len());
-
-    for video in videos {
-        let mut frame_views = Vec::with_capacity(video.frames.len());
-        let mut video_pixels = Vec::with_capacity(video.frames.len());
-        for frame in &video.frames {
-            let image = load_rgb_image(frame)?;
-            let (width, height) = image.dimensions();
-            video_pixels.push(image.into_raw());
-            let pixels = video_pixels.last_mut().unwrap();
-            frame_views.push(sd_image_t {
-                width,
-                height,
-                channel: 3,
-                data: pixels.as_mut_ptr(),
-            });
+            None
+        };
+        if let Some(scheduler) = scheduler {
+            let name = scheduler_name(scheduler).ok_or(DiffusionError::Forward)?;
+            opt.set_str(&key_with_prefix(prefix, "scheduler"), &cstring(name))?;
         }
-
-        let audio = video.audio.as_ref().map_or(
-            sd_audio_t {
-                sample_rate: 0,
-                channels: 0,
-                sample_count: 0,
-                data: null_mut(),
-            },
-            native_audio,
-        );
-        native_videos.push(sd_ref_video_t {
-            frames: if frame_views.is_empty() {
-                null_mut()
-            } else {
-                frame_views.as_mut_ptr()
-            },
-            frame_count: frame_views.len() as i32,
-            fps: video.fps,
-            audio,
-        });
-        frame_views_storage.push(frame_views);
-        pixel_storage.push(video_pixels);
+    }
+    if !high_noise && !params.sigmas.is_empty() {
+        opt.set_floats(&key_with_prefix(prefix, "sigmas"), &params.sigmas)?;
     }
 
-    Ok((native_videos, frame_views_storage, pixel_storage))
-}
-
-fn make_guidance(
-    cfg_scale: f32,
-    img_cfg_scale: f32,
-    guidance: f32,
-    slg_scale: f32,
-    layers: &mut [i32],
-    layer_start: f32,
-    layer_end: f32,
-) -> sd_guidance_params_t {
-    sd_guidance_params_t {
-        txt_cfg: cfg_scale,
-        img_cfg: img_cfg_scale,
-        distilled_guidance: guidance,
-        slg: sd_slg_params_t {
-            layers: layers.as_mut_ptr(),
-            layer_count: layers.len(),
-            layer_start,
-            layer_end,
-            scale: slg_scale,
-        },
+    opt.set_float(
+        &key_with_prefix(prefix, "guidance.txt_cfg"),
+        params.cfg_scale as f64,
+    )?;
+    // Non-finite values are the Rust-side "auto" sentinel and must be omitted:
+    // upstream keeps its own INFINITY default and rejects non-finite floats.
+    if params.img_cfg_scale.is_finite() {
+        opt.set_float(
+            &key_with_prefix(prefix, "guidance.img_cfg"),
+            params.img_cfg_scale as f64,
+        )?;
     }
+    opt.set_float(
+        &key_with_prefix(prefix, "guidance.distilled_guidance"),
+        params.guidance as f64,
+    )?;
+    opt.set_float(
+        &key_with_prefix(prefix, "guidance.slg.scale"),
+        params.slg_scale as f64,
+    )?;
+    if !params.skip_layer.is_empty() {
+        opt.set_ints(
+            &key_with_prefix(prefix, "guidance.slg.layers"),
+            &params.skip_layer,
+        )?;
+    }
+    opt.set_float(
+        &key_with_prefix(prefix, "guidance.slg.layer_start"),
+        params.skip_layer_start as f64,
+    )?;
+    opt.set_float(
+        &key_with_prefix(prefix, "guidance.slg.layer_end"),
+        params.skip_layer_end as f64,
+    )?;
+
+    if !high_noise {
+        if shifted_timestep != 0 {
+            opt.set_int("sample.shifted_timestep", shifted_timestep as i64)?;
+        }
+        if flow_shift.is_finite() {
+            opt.set_float("sample.flow_shift", flow_shift as f64)?;
+        }
+    }
+    if !extra_args.is_empty() {
+        opt.set_str(&key_with_prefix(prefix, "args"), extra_args.as_c_str())?;
+    }
+    Ok(())
 }
 
-fn make_hires_params(
+fn apply_hires_params(
+    opt: &Opt,
     upscaler: Upscaler,
     params: &HiresParams,
     custom_model: Option<&CLibPath>,
-    custom_sigmas: &mut Vec<f32>,
-) -> sd_hires_params_t {
-    sd_hires_params_t {
-        enabled: upscaler != Upscaler::SD_HIRES_UPSCALER_NONE,
-        upscaler,
-        model_path: custom_model.map_or(null(), CLibPath::as_ptr),
-        scale: params.scale,
-        target_width: params.width,
-        target_height: params.height,
-        steps: params.steps,
-        denoising_strength: params.denoising_strength,
-        upscale_tile_size: params.upscale_tile_size,
-        custom_sigmas: custom_sigmas.as_mut_ptr(),
-        custom_sigmas_count: custom_sigmas.len() as i32,
+) -> Result<(), DiffusionError> {
+    opt.set_bool(
+        "hires.enabled",
+        upscaler != Upscaler::SD_HIRES_UPSCALER_NONE,
+    )?;
+    opt.set_str("hires.upscaler", &cstring(upscaler_wire_name(upscaler)))?;
+    if let Some(model) = custom_model {
+        set_optional_path(opt, "hires.model_path", model)?;
     }
+    opt.set_float("hires.scale", params.scale as f64)?;
+    opt.set_int("hires.target_width", params.width as i64)?;
+    opt.set_int("hires.target_height", params.height as i64)?;
+    opt.set_int("hires.steps", params.steps as i64)?;
+    opt.set_float("hires.denoising_strength", params.denoising_strength as f64)?;
+    opt.set_int("hires.upscale_tile_size", params.upscale_tile_size as i64)?;
+    if !params.custom_sigmas.is_empty() {
+        opt.set_floats("hires.sigmas", &params.custom_sigmas)?;
+    }
+    Ok(())
 }
 
-fn sd_image_len(img: sd_image_t) -> Option<usize> {
-    if img.data.is_null() || img.width == 0 || img.height == 0 || img.channel == 0 {
-        return None;
-    }
-
-    let width = usize::try_from(img.width).ok()?;
-    let height = usize::try_from(img.height).ok()?;
-    let channels = usize::try_from(img.channel).ok()?;
-    width.checked_mul(height)?.checked_mul(channels)
+fn apply_tiling_params(opt: &Opt, model_config: &ModelConfig) -> Result<(), DiffusionError> {
+    opt.set_bool("vae_tiling.enabled", model_config.vae_tiling)?;
+    opt.set_bool(
+        "vae_tiling.temporal_tiling",
+        model_config.vae_temporal_tiling,
+    )?;
+    opt.set_int(
+        "vae_tiling.tile_size_w",
+        model_config.vae_tile_size.0 as i64,
+    )?;
+    opt.set_int(
+        "vae_tiling.tile_size_h",
+        model_config.vae_tile_size.1 as i64,
+    )?;
+    opt.set_float(
+        "vae_tiling.target_overlap",
+        model_config.vae_tile_overlap as f64,
+    )?;
+    opt.set_float(
+        "vae_tiling.rel_size_w",
+        model_config.vae_relative_tile_size.0 as f64,
+    )?;
+    opt.set_float(
+        "vae_tiling.rel_size_h",
+        model_config.vae_relative_tile_size.1 as f64,
+    )?;
+    set_optional_string(
+        opt,
+        "vae_tiling.extra_tiling_args",
+        &model_config.vae_extra_tiling_args,
+    )?;
+    Ok(())
 }
 
-/// Normalize the raw pixel data of an [`sd_image_t`] into a tightly packed RGB byte buffer.
-///
-/// stable-diffusion.cpp returns 1-, 3- or 4-channel images depending on the model. Qwen Image
-/// 2.1 and Qwen Image Layered decode to RGBA, so `channel` is 4 for those models. The `image`
-/// crate's `ImageBuffer::from_raw` only checks that the buffer is *at least* large enough, so
-/// handing a 4-channel buffer to an `RgbImage` silently reinterprets the pixels and produces
-/// shifted, broken output. Normalize to RGB here instead.
-fn sd_image_to_rgb_bytes(img: sd_image_t) -> Option<Vec<u8>> {
-    let len = sd_image_len(img)?;
-    let buffer = unsafe { slice::from_raw_parts(img.data, len) };
-    match img.channel {
-        3 => Some(buffer.to_vec()),
-        4 => {
-            // Drop the alpha channel.
-            let mut rgb = Vec::with_capacity(len / 4 * 3);
-            for chunk in buffer.chunks_exact(4) {
-                rgb.extend_from_slice(&chunk[..3]);
-            }
-            Some(rgb)
-        }
-        1 => {
-            // Grayscale output: replicate the single channel across RGB.
-            let mut rgb = Vec::with_capacity(len * 3);
-            for &value in buffer {
-                rgb.extend_from_slice(&[value, value, value]);
-            }
-            Some(rgb)
-        }
-        _ => None,
-    }
+fn load_rgb_tensor(source: &InputImage) -> Result<Tensor, DiffusionError> {
+    let image = load_rgb_image(source)?;
+    Tensor::from_rgb(&image)
 }
 
-fn image_from_sd_image(img: sd_image_t) -> Option<RgbImage> {
-    let buffer = sd_image_to_rgb_bytes(img)?;
-    ImageBuffer::from_raw(img.width, img.height, buffer).map(RgbImage::from)
+fn load_mask_tensor(source: &InputImage) -> Result<Tensor, DiffusionError> {
+    let image = load_rgb_image(source)?;
+    let gray = image::DynamicImage::ImageRgb8(image).to_luma8();
+    Tensor::from_gray(&gray)
 }
 
-unsafe fn owned_native_string(ptr: *mut c_char) -> Result<String, DiffusionError> {
-    if ptr.is_null() {
-        return Err(DiffusionError::NativeString);
+fn load_control_tensor(path: &CLibPath) -> Result<Option<Tensor>, DiffusionError> {
+    if path.is_empty() {
+        return Ok(None);
     }
-
-    let result = unsafe { CStr::from_ptr(ptr) }
-        .to_string_lossy()
-        .into_owned();
-    unsafe {
-        libc_free(ptr.cast());
-    }
-    Ok(result)
+    let image = image::open(PathBuf::from(path))?.to_rgb8();
+    Tensor::from_rgb(&image).map(Some)
 }
 
-fn images_from_sd_frames(frames: *mut sd_image_t, frame_count: i32) -> Vec<RgbImage> {
+fn preview_images(frames: *const *const sd_tensor_t, frame_count: i32) -> Vec<RgbImage> {
     if frames.is_null() || frame_count <= 0 {
         return Vec::new();
     }
-
-    unsafe { slice::from_raw_parts(frames, frame_count as usize) }
+    unsafe { std::slice::from_raw_parts(frames, frame_count as usize) }
         .iter()
-        .copied()
-        .filter(|img| !img.data.is_null())
-        .filter_map(image_from_sd_image)
+        .filter_map(|&frame| TensorView::from_ptr(frame))
+        .filter_map(|frame| frame.into_rgb())
         .collect()
 }
 
-fn audio_from_sd_audio(audio: *const sd_audio_t) -> Option<AudioBuffer> {
-    if audio.is_null() {
-        return None;
-    }
-
-    let audio = unsafe { &*audio };
-    if audio.data.is_null() || audio.sample_count == 0 || audio.channels == 0 {
-        return None;
-    }
-
-    let sample_count = usize::try_from(audio.sample_count).ok()?;
-    let channels = usize::try_from(audio.channels).ok()?;
-    let len = sample_count.checked_mul(channels)?;
-    let samples = unsafe { slice::from_raw_parts(audio.data, len).to_vec() };
-
-    Some(AudioBuffer {
+fn native_audio_descriptor(audio: &AudioBuffer) -> Result<(Tensor, sd_audio_t), DiffusionError> {
+    let tensor = Tensor::from_audio(&audio.samples, audio.channels)?;
+    let descriptor = sd_audio_t {
         sample_rate: audio.sample_rate,
-        channels: audio.channels,
-        samples,
-    })
+        data: tensor.raw(),
+    };
+    Ok((tensor, descriptor))
 }
 
-fn final_video_progress(final_frames: Vec<RgbImage>, audio: *const sd_audio_t) -> ExtProgress {
-    match audio_from_sd_audio(audio) {
+fn upscale_image(
+    upscale_repeats: i32,
+    upscaler: *mut diffusion_rs_sys::sd_upscaler_t,
+    image: RgbImage,
+) -> Result<RgbImage, DiffusionError> {
+    if upscaler.is_null() || upscale_repeats <= 0 {
+        return Ok(image);
+    }
+    let mut current = image;
+    for _ in 0..upscale_repeats {
+        let input = Tensor::from_rgb(&current)?;
+        let opt = Opt::upscale()?;
+        opt.set_tensor("image", &input)?;
+        let mut result_out = null_mut();
+        let status = unsafe { sd_upscale(upscaler, opt.raw(), &mut result_out) };
+        if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+            return Err(status_error(status, "upscale image"));
+        }
+        let result = NativeResult::from_raw(result_out).ok_or(DiffusionError::Upscaler)?;
+        current = result
+            .image(0)
+            .and_then(|view| view.into_rgb())
+            .ok_or(DiffusionError::Upscaler)?;
+    }
+    Ok(current)
+}
+
+fn final_video_progress(final_frames: Vec<RgbImage>, audio: Option<AudioBuffer>) -> ExtProgress {
+    match audio {
         Some(audio) => ExtProgress::FinalFramesWithAudio(final_frames, audio),
         None => ExtProgress::FinalFrames(final_frames),
-    }
-}
-
-struct OwnedImageGenerationResult {
-    ptr: *mut sd_image_generation_result_t,
-}
-
-impl OwnedImageGenerationResult {
-    fn new(ptr: *mut sd_image_generation_result_t) -> Option<Self> {
-        if ptr.is_null() {
-            None
-        } else {
-            Some(Self { ptr })
-        }
-    }
-
-    fn items(&self) -> &[sd_image_result_t] {
-        unsafe {
-            let result = &*self.ptr;
-            if result.items.is_null() || result.count <= 0 {
-                &[]
-            } else {
-                slice::from_raw_parts(result.items, result.count as usize)
-            }
-        }
-    }
-
-    fn first(&self) -> Option<sd_image_t> {
-        self.items().first().map(|item| item.image)
-    }
-}
-
-impl Drop for OwnedImageGenerationResult {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                free_sd_image_generation_result(self.ptr);
-            }
-        }
-    }
-}
-
-struct OwnedVideoGenerationResult {
-    ptr: *mut sd_video_generation_result_t,
-}
-
-impl OwnedVideoGenerationResult {
-    fn new(ptr: *mut sd_video_generation_result_t) -> Option<Self> {
-        if ptr.is_null() {
-            None
-        } else {
-            Some(Self { ptr })
-        }
-    }
-
-    fn frames(&self) -> (*mut sd_image_t, i32) {
-        unsafe {
-            let result = &*self.ptr;
-            (result.frames, result.frame_count)
-        }
-    }
-
-    fn audio(&self) -> *const sd_audio_t {
-        unsafe { (*self.ptr).audio }
-    }
-}
-
-impl Drop for OwnedVideoGenerationResult {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                free_sd_video_generation_result(self.ptr);
-            }
-        }
-    }
-}
-
-struct GeneratedImage {
-    image: sd_image_t,
-    _owner: Option<OwnedImageGenerationResult>,
-}
-
-impl GeneratedImage {
-    fn as_image(&self) -> sd_image_t {
-        self.image
-    }
-}
-
-unsafe fn upscale(
-    upscale_repeats: i32,
-    upscaler_ctx: Option<*mut upscaler_ctx_t>,
-    data: sd_image_t,
-) -> Result<GeneratedImage, DiffusionError> {
-    unsafe {
-        match upscaler_ctx {
-            Some(upscaler_ctx) => {
-                // The ESRGAN upscaler only accepts 3-channel input, so normalize RGBA/grayscale
-                // output (e.g. Qwen Image 2.1) before upscaling. `rgb_buffer` keeps the pixels
-                // alive for the lifetime of `current_image`.
-                let mut rgb_buffer = sd_image_to_rgb_bytes(data).ok_or(DiffusionError::Upscaler)?;
-                let mut current_image = sd_image_t {
-                    width: data.width,
-                    height: data.height,
-                    channel: 3,
-                    data: rgb_buffer.as_mut_ptr(),
-                };
-                let upscale_factor = 4; // unused for RealESRGAN_x4plus_anime_6B.pth
-                let mut current_owner = None;
-                for _ in 0..upscale_repeats {
-                    let mut result_out = null_mut();
-                    let success = diffusion_rs_sys::upscale(
-                        upscaler_ctx,
-                        current_image,
-                        upscale_factor,
-                        &mut result_out,
-                    );
-                    let owned_result = OwnedImageGenerationResult::new(result_out);
-                    let Some(upscaled_image) = owned_result
-                        .as_ref()
-                        .filter(|_| success)
-                        .and_then(OwnedImageGenerationResult::first)
-                        .filter(|image| !image.data.is_null())
-                    else {
-                        return Err(DiffusionError::Upscaler);
-                    };
-                    current_image = upscaled_image;
-                    current_owner = owned_result;
-                }
-                Ok(GeneratedImage {
-                    image: current_image,
-                    _owner: current_owner,
-                })
-            }
-            None => Ok(GeneratedImage {
-                image: data,
-                _owner: None,
-            }),
-        }
     }
 }
 
@@ -3076,175 +3123,135 @@ fn gen_img_maybe_progress(
     mut sender: Option<Sender<Progress>>,
     mut ext_sender: Option<Sender<ExtProgress>>,
 ) -> Result<(), DiffusionError> {
-    let prompt: CLibString = CLibString::from(config.prompt.as_str());
     let files = output_files(config.output.as_deref(), config.batch_count);
-    unsafe {
-        struct ScopeGuard;
-        impl Drop for ScopeGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    sd_set_progress_callback(None, null_mut());
-                    sd_set_preview_callback(
-                        None,
-                        PreviewType::PREVIEW_NONE,
-                        0,
-                        false,
-                        false,
-                        null_mut(),
-                    );
-                }
+    struct ScopeGuard;
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                sd_set_progress_callback(None, null_mut());
+                sd_set_preview_callback(None, c"none".as_ptr(), 1, false, false, null_mut());
             }
         }
-        let _guard = ScopeGuard;
-        let has_init_image = config.init_img.is_present();
-        let has_mask_image = config.mask_img.is_present();
+    }
+    let _guard = ScopeGuard;
 
-        let sd_ctx = model_config.diffusion_ctx()?;
-        model_config.cancel_state.reset();
-        let upscaler_ctx = model_config.upscaler_ctx()?;
+    let has_init_image = config.init_img.is_present();
+    let has_mask_image = config.mask_img.is_present();
 
-        let mut init_image = sd_image_t {
-            width: 0,
-            height: 0,
-            channel: 3,
-            data: std::ptr::null_mut(),
-        };
-        let mut mask_image = sd_image_t {
-            width: config.width as u32,
-            height: config.height as u32,
-            channel: 1,
-            data: null_mut(),
-        };
-        let mut layers = config.sample_params.skip_layer.clone();
-        let guidance = sd_guidance_params_t {
-            txt_cfg: config.sample_params.cfg_scale,
-            img_cfg: config.sample_params.img_cfg_scale,
-            distilled_guidance: config.sample_params.guidance,
-            slg: sd_slg_params_t {
-                layers: layers.as_mut_ptr(),
-                layer_count: config.sample_params.skip_layer.len(),
-                layer_start: config.sample_params.skip_layer_start,
-                layer_end: config.sample_params.skip_layer_end,
-                scale: config.sample_params.slg_scale,
-            },
-        };
-        let scheduler = if model_config.scheduler == Scheduler::SCHEDULER_COUNT {
-            sd_get_default_scheduler(sd_ctx, config.sample_params.sampling_method)
-        } else {
-            model_config.scheduler
-        };
-        let sample_method =
-            if config.sample_params.sampling_method == SampleMethod::SAMPLE_METHOD_COUNT {
-                sd_get_default_sample_method(sd_ctx)
-            } else {
-                config.sample_params.sampling_method
-            };
-        let mut custom_sigmas = config.sample_params.sigmas.clone();
-        let sample_params = sd_sample_params_t {
-            guidance,
-            sample_method,
-            sample_steps: config.sample_params.steps,
-            eta: config.sample_params.eta,
-            scheduler,
-            shifted_timestep: model_config.timestep_shift,
-            custom_sigmas: custom_sigmas.as_mut_ptr(),
-            custom_sigmas_count: custom_sigmas.len() as i32,
-            flow_shift: model_config.flow_shift,
-            extra_sample_args: model_config.extra_sample_params.as_optional_ptr(),
-        };
-        let control_image = sd_image_t {
-            width: 0,
-            height: 0,
-            channel: 3,
-            data: null_mut(),
-        };
-        let vae_tiling_params = sd_tiling_params_t {
-            enabled: model_config.vae_tiling,
-            temporal_tiling: model_config.vae_temporal_tiling,
-            tile_size_w: model_config.vae_tile_size.0,
-            tile_size_h: model_config.vae_tile_size.1,
-            target_overlap: model_config.vae_tile_overlap,
-            rel_size_w: model_config.vae_relative_tile_size.0,
-            rel_size_h: model_config.vae_relative_tile_size.1,
-            extra_tiling_args: model_config.vae_extra_tiling_args.as_optional_ptr(),
-        };
-        let pm_params = sd_pm_params_t {
-            id_images: null_mut(),
-            id_images_count: 0,
-            id_embed_path: model_config.pm_id_embed_path.as_ptr(),
-            style_strength: config.pm_style_strength,
-        };
-        let pulid_params = sd_pulid_params_t {
-            id_embedding_path: config.pulid_id_embedding.as_ptr(),
-            id_weight: config.pulid_id_weight,
-        };
+    let sd_ctx = unsafe { model_config.diffusion_ctx()? };
+    model_config.cancel_state.reset();
+    let upscaler_ctx = unsafe { model_config.upscaler_ctx()? }.unwrap_or(null_mut());
 
-        // Declare the buffer in the function scope so it outlives the match block
-        let mut image_buffer: Vec<u8> = Vec::new();
-        let mut mask_buffer: Vec<u8> = Vec::new();
+    let opt = Opt::image()?;
+    opt.set_str("prompt", &cstring(&config.prompt))?;
+    opt.set_str("negative_prompt", config.negative_prompt.as_c_str())?;
+    if config.clip_skip != ClipSkip::Unspecified {
+        opt.set_int("clip_skip", config.clip_skip as i64)?;
+    }
+    opt.set_int("width", config.width as i64)?;
+    opt.set_int("height", config.height as i64)?;
+    opt.set_float("strength", config.strength as f64)?;
+    opt.set_int("seed", config.seed)?;
+    opt.set_int("batch_count", config.batch_count as i64)?;
+    // The C API treats the presence of this key as an explicit request for the
+    // Qwen Image Layered model and rejects it for every other model. Omit it at
+    // the upstream default, which stable-diffusion.cpp already applies.
+    if config.qwen_image_layers != DEFAULT_QWEN_IMAGE_LAYERS {
+        opt.set_int("qwen_image_layers", config.qwen_image_layers as i64)?;
+    }
+    opt.set_float("control_strength", config.control_strength as f64)?;
+    opt.set_float("photomaker.style_strength", config.pm_style_strength as f64)?;
+    set_optional_path(&opt, "pulid.id_embedding_path", &config.pulid_id_embedding)?;
+    opt.set_float("pulid.id_weight", config.pulid_id_weight as f64)?;
+    opt.set_bool(
+        "circular_x",
+        model_config.circular || model_config.circular_x,
+    )?;
+    opt.set_bool(
+        "circular_y",
+        model_config.circular || model_config.circular_y,
+    )?;
 
-        if has_init_image {
-            let img = load_rgb_image(&config.init_img)?;
-            let (width, height) = img.dimensions();
-            image_buffer = img.into_raw();
+    // Keep every tensor alive until after the generation call. The setters retain
+    // their own reference, but holding the handles keeps the intent explicit.
+    let mut init_tensor = None;
+    if has_init_image {
+        let tensor = load_rgb_tensor(&config.init_img)?;
+        opt.set_tensor("init_image", &tensor)?;
+        init_tensor = Some(tensor);
+    }
+    let mut mask_tensor = None;
+    if has_mask_image {
+        let tensor = load_mask_tensor(&config.mask_img)?;
+        opt.set_tensor("mask_image", &tensor)?;
+        mask_tensor = Some(tensor);
+    }
+    let mut control_tensor = load_control_tensor(&config.control_image)?;
+    if let Some(tensor) = &control_tensor {
+        opt.set_tensor("control_image", tensor)?;
+    }
+    let ref_tensors = config
+        .ref_images
+        .iter()
+        .map(load_rgb_tensor)
+        .collect::<Result<Vec<_>, _>>()?;
+    if !ref_tensors.is_empty() {
+        opt.set_tensors("ref_images", &ref_tensors)?;
+    }
 
-            init_image = sd_image_t {
-                width,
-                height,
-                channel: 3,
-                data: image_buffer.as_mut_ptr(),
-            }
-        }
+    apply_sample_params(
+        &opt,
+        &config.sample_params,
+        "sample",
+        &model_config.extra_sample_params,
+        model_config.timestep_shift,
+        model_config.flow_shift,
+        model_config.scheduler,
+        false,
+    )?;
+    apply_cache_params(&opt, &config.cache.0, config.cache.1.as_ref())?;
+    apply_hires_params(
+        &opt,
+        model_config.hires_params.0,
+        &model_config.hires_params.1,
+        model_config.hires_params.2.as_ref(),
+    )?;
+    apply_tiling_params(&opt, model_config)?;
 
-        if has_mask_image {
-            let img = load_rgb_image(&config.mask_img)?;
-            let (width, height) = img.dimensions();
-            // Masks have to have single channel luminosity information only
-            let gray = image::DynamicImage::ImageRgb8(img).to_luma8();
-            mask_buffer = gray.into_raw();
+    let loras: Vec<sd_lora_t> = model_config
+        .lora_models
+        .iter()
+        .map(|(c_path, spec)| sd_lora_t {
+            is_high_noise: spec.is_high_noise,
+            multiplier: spec.multiplier,
+            path: c_path.as_ptr(),
+        })
+        .collect();
+    if !loras.is_empty() {
+        opt.set_loras("loras", &loras)?;
+    }
 
-            mask_image = sd_image_t {
-                width,
-                height,
-                channel: 1,
-                data: mask_buffer.as_mut_ptr(),
-            }
-        }
+    let image_preprocess = image_preprocess_rules(&config.image_preprocess, config.canny);
+    if !image_preprocess.is_empty() {
+        opt.set_str("image_preprocess.rules", image_preprocess.as_c_str())?;
+    }
 
-        // stable-diffusion.cpp assumes that a mask is also included with the img2img flow
-        // if a mask is not provided, we use a flat white mask meaning all of the image is in scope
-        // otherwise generate_image throws a sigsegv when it tries to assign the mask
-        if !image_buffer.is_empty() && mask_buffer.is_empty() {
-            let img: ImageBuffer<image::Luma<u8>, Vec<u8>> =
-                ImageBuffer::from_pixel(init_image.width, init_image.height, image::Luma([255]));
-            mask_buffer = img.into_raw();
-            mask_image = sd_image_t {
-                width: init_image.width,
-                height: init_image.height,
-                channel: 1,
-                data: mask_buffer.as_mut_ptr(),
-            }
-        }
-
-        let (mut ref_image_list, _ref_pixel_storage) = prepare_ref_images(&config.ref_images)?;
-        let num_ref_images = ref_image_list.len();
-        let ref_image_ptr = if num_ref_images > 0 {
-            ref_image_list.as_mut_ptr()
-        } else {
-            null_mut()
-        };
-
+    if config.preview_mode != PreviewType::PREVIEW_NONE
+        && (ext_sender.is_some() || config.preview_output.is_some())
+    {
         unsafe extern "C" fn save_preview_local(
             _step: ::std::os::raw::c_int,
-            _frame_count: ::std::os::raw::c_int,
-            frames: *mut sd_image_t,
+            frame_count: ::std::os::raw::c_int,
+            frames: *const *const sd_tensor_t,
             _is_noisy: bool,
             data: *mut ::std::os::raw::c_void,
         ) {
             let _ = catch_unwind(|| unsafe {
                 let path = &*data.cast::<Option<PathBuf>>();
-                if let Some(path) = path {
-                    let _ = save_img(*frames, path, None);
+                if let Some(path) = path
+                    && let Some(image) = preview_images(frames, frame_count).into_iter().next()
+                {
+                    let _ = image.save(path);
                 }
             });
         }
@@ -3252,7 +3259,7 @@ fn gen_img_maybe_progress(
         unsafe extern "C" fn send_preview_local(
             _step: ::std::os::raw::c_int,
             frame_count: ::std::os::raw::c_int,
-            frames: *mut sd_image_t,
+            frames: *const *const sd_tensor_t,
             _is_noisy: bool,
             data: *mut ::std::os::raw::c_void,
         ) {
@@ -3261,199 +3268,122 @@ fn gen_img_maybe_progress(
                 let Some(sender) = sender else {
                     return;
                 };
-                let images = images_from_sd_frames(frames, frame_count);
+                let images = preview_images(frames, frame_count);
                 let _ = sender.send(ExtProgress::PreviewFrames(images));
             });
         }
 
-        if config.preview_mode != PreviewType::PREVIEW_NONE {
-            match ext_sender {
-                Some(_) => {
-                    sd_set_preview_callback(
-                        Some(send_preview_local),
-                        config.preview_mode,
-                        config.preview_interval,
-                        !config.preview_noisy,
-                        config.preview_noisy,
-                        &mut ext_sender as *mut _ as *mut c_void,
-                    );
-                }
-                None => {
-                    if config.preview_output.is_some() {
-                        let data = &config.preview_output as *const Option<PathBuf>;
-
-                        sd_set_preview_callback(
-                            Some(save_preview_local),
-                            config.preview_mode,
-                            config.preview_interval,
-                            !config.preview_noisy,
-                            config.preview_noisy,
-                            data as *mut c_void,
-                        );
-                    }
-                }
-            }
-        }
-
-        if sender.is_some() {
-            unsafe extern "C" fn progress_callback(
-                step: ::std::os::raw::c_int,
-                steps: ::std::os::raw::c_int,
-                time: f32,
-                data: *mut ::std::os::raw::c_void,
-            ) {
-                let _ = catch_unwind(|| unsafe {
-                    let sender = &*data.cast::<Option<Sender<Progress>>>();
-
-                    if let Some(sender) = sender {
-                        let _ = sender.send(Progress { step, steps, time });
-                    }
-                });
-            }
-            let sender_ptr: *mut c_void = &mut sender as *mut _ as *mut c_void;
-            sd_set_progress_callback(Some(progress_callback), sender_ptr);
-        } else if ext_sender.is_some() {
-            unsafe extern "C" fn ext_progress_callback(
-                step: ::std::os::raw::c_int,
-                steps: ::std::os::raw::c_int,
-                time: f32,
-                data: *mut ::std::os::raw::c_void,
-            ) {
-                let _ = catch_unwind(|| unsafe {
-                    let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
-
-                    if let Some(sender) = sender {
-                        let _ = sender.send(ExtProgress::Progress(Progress { step, steps, time }));
-                    }
-                });
-            }
-            let sender_ptr: *mut c_void = &mut ext_sender as *mut _ as *mut c_void;
-            sd_set_progress_callback(Some(ext_progress_callback), sender_ptr);
-        }
-
-        let loras: Vec<sd_lora_t> = model_config
-            .lora_models
-            .iter()
-            .map(|(c_path, spec)| sd_lora_t {
-                is_high_noise: spec.is_high_noise,
-                multiplier: spec.multiplier,
-                path: c_path.as_ptr(),
-            })
-            .collect();
-
-        let mut cache = config.cache.0;
-        if let Some(scm_mask) = &config.cache.1 {
-            cache.scm_mask = scm_mask.as_ptr();
-        }
-
-        let mut hires_custom_sigmas = model_config.hires_params.1.custom_sigmas.clone();
-        let hires = make_hires_params(
-            model_config.hires_params.0,
-            &model_config.hires_params.1,
-            model_config.hires_params.2.as_ref(),
-            &mut hires_custom_sigmas,
-        );
-
-        let mut sd_img_gen_params: sd_img_gen_params_t = std::mem::zeroed();
-        sd_img_gen_params_init(&mut sd_img_gen_params);
-        sd_img_gen_params.prompt = prompt.as_ptr();
-        sd_img_gen_params.negative_prompt = config.negative_prompt.as_ptr();
-        sd_img_gen_params.clip_skip = config.clip_skip as i32;
-        sd_img_gen_params.init_image = init_image;
-        sd_img_gen_params.ref_images = ref_image_ptr;
-        sd_img_gen_params.ref_images_count = num_ref_images as i32;
-        sd_img_gen_params.mask_image = mask_image;
-        sd_img_gen_params.width = config.width;
-        sd_img_gen_params.height = config.height;
-        sd_img_gen_params.sample_params = sample_params;
-        sd_img_gen_params.strength = config.strength;
-        sd_img_gen_params.seed = config.seed;
-        sd_img_gen_params.batch_count = config.batch_count;
-        sd_img_gen_params.qwen_image_layers = config.qwen_image_layers;
-        sd_img_gen_params.control_image = control_image;
-        sd_img_gen_params.control_strength = config.control_strength;
-        sd_img_gen_params.pm_params = pm_params;
-        sd_img_gen_params.pulid_params = pulid_params;
-        sd_img_gen_params.vae_tiling_params = vae_tiling_params;
-        sd_img_gen_params.cache = cache;
-        sd_img_gen_params.loras = loras.as_ptr();
-        sd_img_gen_params.lora_count = loras.len() as u32;
-        sd_img_gen_params.hires = hires;
-        sd_img_gen_params.circular_x = model_config.circular || model_config.circular_x;
-        sd_img_gen_params.circular_y = model_config.circular || model_config.circular_y;
-        let image_preprocess = image_preprocess_rules(&config.image_preprocess, config.canny);
-        sd_img_gen_params.image_preprocess = sd_image_preprocess_params_t {
-            rules: image_preprocess.as_optional_ptr(),
+        let mode = cstring(preview_mode_wire_name(config.preview_mode));
+        let (callback, data): (
+            unsafe extern "C" fn(
+                ::std::os::raw::c_int,
+                ::std::os::raw::c_int,
+                *const *const sd_tensor_t,
+                bool,
+                *mut ::std::os::raw::c_void,
+            ),
+            *mut c_void,
+        ) = if ext_sender.is_some() {
+            (send_preview_local, &mut ext_sender as *mut _ as *mut c_void)
+        } else {
+            (
+                save_preview_local,
+                &config.preview_output as *const Option<PathBuf> as *mut c_void,
+            )
         };
-
-        let params_str = owned_native_string(sd_img_gen_params_to_str(&sd_img_gen_params))?;
-
-        let mut result_out: *mut sd_image_generation_result_t = null_mut();
-        let success = generate_image(sd_ctx, &sd_img_gen_params, &mut result_out);
-        let generated_images = OwnedImageGenerationResult::new(result_out);
-        let ret = {
-            if !success {
-                if model_config.cancel_state.mode() != GenerationCancelMode::Reset {
-                    return Err(DiffusionError::Cancelled);
-                }
-                return Err(DiffusionError::Forward);
-            }
-            let Some(generated_images) = generated_images.as_ref() else {
-                if model_config.cancel_state.mode() != GenerationCancelMode::Reset {
-                    return Err(DiffusionError::Cancelled);
-                }
-                return Err(DiffusionError::Forward);
-            };
-            let image_slices = generated_images.items();
-            let completed_images = image_slices
-                .iter()
-                .take_while(|item| !item.image.data.is_null())
-                .count();
-            if completed_images == 0 {
-                return Err(
-                    if model_config.cancel_state.mode() == GenerationCancelMode::Reset {
-                        DiffusionError::Forward
-                    } else {
-                        DiffusionError::Cancelled
-                    },
-                );
-            }
-            if completed_images < image_slices.len()
-                && model_config.cancel_state.mode() != GenerationCancelMode::NewLatents
-            {
-                return Err(DiffusionError::Forward);
-            }
-            if ext_sender.is_some() {
-                for item in image_slices.iter().take(completed_images) {
-                    match upscale(model_config.upscale_repeats, upscaler_ctx, item.image) {
-                        Ok(upscaled) => {
-                            let _ = image_from_sd_image(upscaled.as_image()).and_then(|img| {
-                                ext_sender
-                                    .as_ref()
-                                    .unwrap()
-                                    .send(ExtProgress::FinalImage(img))
-                                    .ok()
-                            });
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
-            } else {
-                for (item, path) in image_slices.iter().take(completed_images).zip(files) {
-                    match upscale(model_config.upscale_repeats, upscaler_ctx, item.image) {
-                        Ok(upscaled) => save_img(upscaled.as_image(), &path, Some(&params_str))?,
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-            Ok(())
+        let status = unsafe {
+            sd_set_preview_callback(
+                Some(callback),
+                mode.as_ptr(),
+                config.preview_interval,
+                !config.preview_noisy,
+                config.preview_noisy,
+                data,
+            )
         };
-        ret
+        if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+            return Err(status_error(status, "register preview callback"));
+        }
     }
+
+    if sender.is_some() {
+        unsafe extern "C" fn progress_callback(
+            step: ::std::os::raw::c_int,
+            steps: ::std::os::raw::c_int,
+            time: f32,
+            data: *mut ::std::os::raw::c_void,
+        ) {
+            let _ = catch_unwind(|| unsafe {
+                let sender = &*data.cast::<Option<Sender<Progress>>>();
+                if let Some(sender) = sender {
+                    let _ = sender.send(Progress { step, steps, time });
+                }
+            });
+        }
+        let sender_ptr: *mut c_void = &mut sender as *mut _ as *mut c_void;
+        unsafe { sd_set_progress_callback(Some(progress_callback), sender_ptr) };
+    } else if ext_sender.is_some() {
+        unsafe extern "C" fn ext_progress_callback(
+            step: ::std::os::raw::c_int,
+            steps: ::std::os::raw::c_int,
+            time: f32,
+            data: *mut ::std::os::raw::c_void,
+        ) {
+            let _ = catch_unwind(|| unsafe {
+                let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
+                if let Some(sender) = sender {
+                    let _ = sender.send(ExtProgress::Progress(Progress { step, steps, time }));
+                }
+            });
+        }
+        let sender_ptr: *mut c_void = &mut ext_sender as *mut _ as *mut c_void;
+        unsafe { sd_set_progress_callback(Some(ext_progress_callback), sender_ptr) };
+    }
+
+    let mut result_out = null_mut();
+    let status = unsafe { sd_generate_image(sd_ctx, opt.raw(), &mut result_out) };
+    if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+        return Err(status_error(status, "generate image"));
+    }
+    let result = NativeResult::from_raw(result_out).ok_or(DiffusionError::Forward)?;
+    let completed_images = result.image_count();
+    if completed_images == 0 {
+        return Err(
+            if model_config.cancel_state.mode() == GenerationCancelMode::Reset {
+                DiffusionError::Forward
+            } else {
+                DiffusionError::Cancelled
+            },
+        );
+    }
+
+    if let Some(ext_sender) = ext_sender.as_ref() {
+        for index in 0..completed_images {
+            let image = result
+                .image(index)
+                .and_then(|view| view.into_rgb())
+                .ok_or(DiffusionError::Forward)?;
+            let image = upscale_image(model_config.upscale_repeats, upscaler_ctx, image)?;
+            let _ = ext_sender.send(ExtProgress::FinalImage(image));
+        }
+    } else {
+        for (index, path) in (0..completed_images).zip(files) {
+            let image = result
+                .image(index)
+                .and_then(|view| view.into_rgb())
+                .ok_or(DiffusionError::Forward)?;
+            let params = result.generation_info(index);
+            let image = upscale_image(model_config.upscale_repeats, upscaler_ctx, image)?;
+            save_img(&image, &path, params.as_deref())?;
+        }
+    }
+
+    drop(control_tensor.take());
+    drop(init_tensor.take());
+    drop(mask_tensor.take());
+    drop(ref_tensors);
+    drop(loras);
+    Ok(())
 }
 
 fn gen_video_maybe_progress(
@@ -3462,343 +3392,265 @@ fn gen_video_maybe_progress(
     mut sender: Option<Sender<Progress>>,
     mut ext_sender: Option<Sender<ExtProgress>>,
 ) -> Result<(), DiffusionError> {
-    let prompt: CLibString = CLibString::from(config.prompt.as_str());
-    unsafe {
-        struct ScopeGuard;
-        impl Drop for ScopeGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    sd_set_progress_callback(None, null_mut());
-                    sd_set_preview_callback(
-                        None,
-                        PreviewType::PREVIEW_NONE,
-                        0,
-                        false,
-                        false,
-                        null_mut(),
-                    );
-                }
+    struct ScopeGuard;
+    impl Drop for ScopeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                sd_set_progress_callback(None, null_mut());
+                sd_set_preview_callback(None, c"none".as_ptr(), 1, false, false, null_mut());
             }
         }
-        let _guard = ScopeGuard;
+    }
+    let _guard = ScopeGuard;
 
-        let has_init_image = config.init_img.is_present();
-        let has_end_image = config.end_img.is_present();
+    let has_init_image = config.init_img.is_present();
+    let has_end_image = config.end_img.is_present();
 
-        let sd_ctx = model_config.diffusion_ctx()?;
-        model_config.cancel_state.reset();
+    let sd_ctx = unsafe { model_config.diffusion_ctx()? };
+    model_config.cancel_state.reset();
 
-        let mut init_image = sd_image_t {
-            width: 0,
-            height: 0,
-            channel: 3,
-            data: null_mut(),
-        };
-        let mut end_image = sd_image_t {
-            width: 0,
-            height: 0,
-            channel: 3,
-            data: null_mut(),
-        };
+    let opt = Opt::video()?;
+    opt.set_str("prompt", &cstring(&config.prompt))?;
+    opt.set_str("negative_prompt", config.negative_prompt.as_c_str())?;
+    if config.clip_skip != ClipSkip::Unspecified {
+        opt.set_int("clip_skip", config.clip_skip as i64)?;
+    }
+    opt.set_int("width", config.width as i64)?;
+    opt.set_int("height", config.height as i64)?;
+    opt.set_float("strength", config.strength as f64)?;
+    opt.set_int("seed", config.seed)?;
+    opt.set_int("video_frames", config.video_frames as i64)?;
+    if config.fps > 0 {
+        opt.set_int("fps", config.fps as i64)?;
+    }
+    opt.set_float("moe_boundary", config.moe_boundary as f64)?;
+    opt.set_float("vace_strength", config.vace_strength as f64)?;
+    opt.set_bool(
+        "circular_x",
+        model_config.circular || model_config.circular_x,
+    )?;
+    opt.set_bool(
+        "circular_y",
+        model_config.circular || model_config.circular_y,
+    )?;
 
-        let mut layers = config.sample_params.skip_layer.clone();
-        let guidance = make_guidance(
-            config.sample_params.cfg_scale,
-            config.sample_params.img_cfg_scale,
-            config.sample_params.guidance,
-            config.sample_params.slg_scale,
-            &mut layers,
-            config.sample_params.skip_layer_start,
-            config.sample_params.skip_layer_end,
-        );
-        let mut high_noise_layers = config.high_noise_sample_params.skip_layer.clone();
-        let high_noise_guidance = make_guidance(
-            config.high_noise_sample_params.cfg_scale,
-            config.high_noise_sample_params.img_cfg_scale,
-            config.high_noise_sample_params.guidance,
-            config.high_noise_sample_params.slg_scale,
-            &mut high_noise_layers,
-            config.high_noise_sample_params.skip_layer_start,
-            config.high_noise_sample_params.skip_layer_end,
-        );
+    let mut init_tensor = None;
+    if has_init_image {
+        let tensor = load_rgb_tensor(&config.init_img)?;
+        opt.set_tensor("init_image", &tensor)?;
+        init_tensor = Some(tensor);
+    }
+    let mut end_tensor = None;
+    if has_end_image {
+        let tensor = load_rgb_tensor(&config.end_img)?;
+        opt.set_tensor("end_image", &tensor)?;
+        end_tensor = Some(tensor);
+    }
+    let ref_tensors = config
+        .ref_images
+        .iter()
+        .map(load_rgb_tensor)
+        .collect::<Result<Vec<_>, _>>()?;
+    if !ref_tensors.is_empty() {
+        opt.set_tensors("ref_images", &ref_tensors)?;
+    }
 
-        let sample_method =
-            if config.sample_params.sampling_method == SampleMethod::SAMPLE_METHOD_COUNT {
-                sd_get_default_sample_method(sd_ctx)
-            } else {
-                config.sample_params.sampling_method
-            };
-        let high_noise_sample_method = if config.high_noise_sample_params.sampling_method
-            == SampleMethod::SAMPLE_METHOD_COUNT
-        {
-            sd_get_default_sample_method(sd_ctx)
+    let mut control_frame_tensors = Vec::new();
+    if !config.control_frames.is_empty() {
+        let frames = config
+            .control_frames
+            .iter()
+            .map(load_rgb_image)
+            .collect::<Result<Vec<_>, _>>()?;
+        let tensor = Tensor::from_frames(&frames)?;
+        opt.set_tensor("control_frames", &tensor)?;
+        control_frame_tensors.push(tensor);
+    }
+
+    let mut ref_video_tensors = Vec::new();
+    let mut ref_video_audio_tensors = Vec::new();
+    let mut ref_videos = Vec::new();
+    for video in &config.ref_videos {
+        let frames = video
+            .frames
+            .iter()
+            .map(load_rgb_image)
+            .collect::<Result<Vec<_>, _>>()?;
+        let tensor = Tensor::from_frames(&frames)?;
+        let audio = if let Some(audio) = &video.audio {
+            let (audio_tensor, descriptor) = native_audio_descriptor(audio)?;
+            ref_video_audio_tensors.push(audio_tensor);
+            descriptor
         } else {
-            config.high_noise_sample_params.sampling_method
+            sd_audio_t {
+                sample_rate: 0,
+                data: std::ptr::null(),
+            }
         };
-        let scheduler = if model_config.scheduler == Scheduler::SCHEDULER_COUNT {
-            sd_get_default_scheduler(sd_ctx, sample_method)
-        } else {
-            model_config.scheduler
-        };
-        let high_noise_scheduler =
-            if config.high_noise_sample_params.scheduler == Scheduler::SCHEDULER_COUNT {
-                scheduler
-            } else {
-                config.high_noise_sample_params.scheduler
-            };
-        let mut high_noise_sigmas = config.high_noise_sample_params.sigmas.clone();
-        let mut custom_sigmas = config.sample_params.sigmas.clone();
+        ref_videos.push(sd_video_t {
+            data: tensor.raw(),
+            fps: video.fps,
+            audio,
+        });
+        ref_video_tensors.push(tensor);
+    }
+    if !ref_videos.is_empty() {
+        opt.set_videos("ref_videos", &ref_videos)?;
+    }
 
-        let sample_params = sd_sample_params_t {
-            guidance,
-            sample_method,
-            sample_steps: config.sample_params.steps,
-            eta: config.sample_params.eta,
-            scheduler,
-            shifted_timestep: model_config.timestep_shift,
-            custom_sigmas: custom_sigmas.as_mut_ptr(),
-            custom_sigmas_count: custom_sigmas.len() as i32,
-            flow_shift: model_config.flow_shift,
-            extra_sample_args: model_config.extra_sample_params.as_optional_ptr(),
-        };
-        let high_noise_sample_params = sd_sample_params_t {
-            guidance: high_noise_guidance,
-            sample_method: high_noise_sample_method,
-            sample_steps: config.high_noise_sample_params.steps,
-            eta: config.high_noise_sample_params.eta,
-            scheduler: high_noise_scheduler,
-            shifted_timestep: model_config.timestep_shift,
-            custom_sigmas: high_noise_sigmas.as_mut_ptr(),
-            custom_sigmas_count: high_noise_sigmas.len() as i32,
-            flow_shift: model_config.flow_shift,
-            extra_sample_args: model_config.extra_sample_params.as_optional_ptr(),
-        };
-        let vae_tiling_params = sd_tiling_params_t {
-            enabled: model_config.vae_tiling,
-            temporal_tiling: model_config.vae_temporal_tiling,
-            tile_size_w: model_config.vae_tile_size.0,
-            tile_size_h: model_config.vae_tile_size.1,
-            target_overlap: model_config.vae_tile_overlap,
-            rel_size_w: model_config.vae_relative_tile_size.0,
-            rel_size_h: model_config.vae_relative_tile_size.1,
-            extra_tiling_args: model_config.vae_extra_tiling_args.as_optional_ptr(),
-        };
+    let mut ref_audio_tensors = Vec::new();
+    let mut ref_audios = Vec::new();
+    for audio in &config.ref_audios {
+        let (tensor, descriptor) = native_audio_descriptor(audio)?;
+        ref_audios.push(descriptor);
+        ref_audio_tensors.push(tensor);
+    }
+    if !ref_audios.is_empty() {
+        opt.set_audios("ref_audios", &ref_audios)?;
+    }
 
-        let mut _init_buffer: Option<Vec<u8>> = None;
-        let mut _end_buffer: Option<Vec<u8>> = None;
-        let mut control_frame_storage: Vec<Vec<u8>> = Vec::new();
-        let mut control_frames: Vec<sd_image_t> = Vec::new();
-        let (mut native_ref_videos, _ref_video_frames, _ref_video_pixel_storage) =
-            prepare_ref_videos(&config.ref_videos)?;
-        let mut native_ref_audios: Vec<sd_audio_t> =
-            config.ref_audios.iter().map(native_audio).collect();
+    apply_sample_params(
+        &opt,
+        &config.sample_params,
+        "sample",
+        &model_config.extra_sample_params,
+        model_config.timestep_shift,
+        model_config.flow_shift,
+        model_config.scheduler,
+        false,
+    )?;
+    apply_sample_params(
+        &opt,
+        &config.high_noise_sample_params,
+        "high_noise_sample",
+        &model_config.extra_sample_params,
+        0,
+        f32::INFINITY,
+        Scheduler::SCHEDULER_COUNT,
+        true,
+    )?;
+    apply_cache_params(&opt, &config.cache.0, config.cache.1.as_ref())?;
+    apply_hires_params(
+        &opt,
+        config.hires_params.0,
+        &config.hires_params.1,
+        config.hires_params.2.as_ref(),
+    )?;
+    apply_tiling_params(&opt, model_config)?;
 
-        if has_init_image {
-            let img = load_rgb_image(&config.init_img)?;
-            let (width, height) = img.dimensions();
-            let mut buffer = img.into_raw();
-            init_image = sd_image_t {
-                width,
-                height,
-                channel: 3,
-                data: buffer.as_mut_ptr(),
-            };
-            _init_buffer = Some(buffer);
-        }
+    let loras: Vec<sd_lora_t> = model_config
+        .lora_models
+        .iter()
+        .map(|(c_path, spec)| sd_lora_t {
+            is_high_noise: spec.is_high_noise,
+            multiplier: spec.multiplier,
+            path: c_path.as_ptr(),
+        })
+        .collect();
+    if !loras.is_empty() {
+        opt.set_loras("loras", &loras)?;
+    }
 
-        if has_end_image {
-            let img = load_rgb_image(&config.end_img)?;
-            let (width, height) = img.dimensions();
-            let mut buffer = img.into_raw();
-            end_image = sd_image_t {
-                width,
-                height,
-                channel: 3,
-                data: buffer.as_mut_ptr(),
-            };
-            _end_buffer = Some(buffer);
-        }
+    if !config.image_preprocess.is_empty() {
+        opt.set_str("image_preprocess.rules", config.image_preprocess.as_c_str())?;
+    }
 
-        for control_image in &config.control_frames {
-            let img = load_rgb_image(control_image)?;
-            let (width, height) = img.dimensions();
-            let frame = img.into_raw();
-            control_frame_storage.push(frame);
-            let storage_ref = control_frame_storage.last_mut().unwrap();
-            control_frames.push(sd_image_t {
-                width,
-                height,
-                channel: 3,
-                data: storage_ref.as_mut_ptr(),
+    if config.preview_mode != PreviewType::PREVIEW_NONE && ext_sender.is_some() {
+        unsafe extern "C" fn send_preview_frames(
+            _step: ::std::os::raw::c_int,
+            frame_count: ::std::os::raw::c_int,
+            frames: *const *const sd_tensor_t,
+            _is_noisy: bool,
+            data: *mut ::std::os::raw::c_void,
+        ) {
+            let _ = catch_unwind(|| unsafe {
+                let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
+                let Some(sender) = sender else {
+                    return;
+                };
+                let images = preview_images(frames, frame_count);
+                let _ = sender.send(ExtProgress::PreviewFrames(images));
             });
         }
 
-        if config.preview_mode != PreviewType::PREVIEW_NONE && ext_sender.is_some() {
-            unsafe extern "C" fn send_preview_frames(
-                _step: ::std::os::raw::c_int,
-                frame_count: ::std::os::raw::c_int,
-                frames: *mut sd_image_t,
-                _is_noisy: bool,
-                data: *mut ::std::os::raw::c_void,
-            ) {
-                let _ = catch_unwind(|| unsafe {
-                    let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
-                    let Some(sender) = sender else {
-                        return;
-                    };
-                    let images = images_from_sd_frames(frames, frame_count);
-                    let _ = sender.send(ExtProgress::PreviewFrames(images));
-                });
-            }
-
+        let mode = cstring(preview_mode_wire_name(config.preview_mode));
+        let status = unsafe {
             sd_set_preview_callback(
                 Some(send_preview_frames),
-                config.preview_mode,
+                mode.as_ptr(),
                 config.preview_interval,
                 !config.preview_noisy,
                 config.preview_noisy,
                 &mut ext_sender as *mut _ as *mut c_void,
-            );
-        }
-
-        if sender.is_some() {
-            unsafe extern "C" fn progress_callback(
-                step: ::std::os::raw::c_int,
-                steps: ::std::os::raw::c_int,
-                time: f32,
-                data: *mut ::std::os::raw::c_void,
-            ) {
-                let _ = catch_unwind(|| unsafe {
-                    let sender = &*data.cast::<Option<Sender<Progress>>>();
-
-                    if let Some(sender) = sender {
-                        let _ = sender.send(Progress { step, steps, time });
-                    }
-                });
-            }
-            let sender_ptr: *mut c_void = &mut sender as *mut _ as *mut c_void;
-            sd_set_progress_callback(Some(progress_callback), sender_ptr);
-        } else if ext_sender.is_some() {
-            unsafe extern "C" fn ext_progress_callback(
-                step: ::std::os::raw::c_int,
-                steps: ::std::os::raw::c_int,
-                time: f32,
-                data: *mut ::std::os::raw::c_void,
-            ) {
-                let _ = catch_unwind(|| unsafe {
-                    let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
-
-                    if let Some(sender) = sender {
-                        let _ = sender.send(ExtProgress::Progress(Progress { step, steps, time }));
-                    }
-                });
-            }
-            let sender_ptr: *mut c_void = &mut ext_sender as *mut _ as *mut c_void;
-            sd_set_progress_callback(Some(ext_progress_callback), sender_ptr);
-        }
-
-        let loras: Vec<sd_lora_t> = model_config
-            .lora_models
-            .iter()
-            .map(|(c_path, spec)| sd_lora_t {
-                is_high_noise: spec.is_high_noise,
-                multiplier: spec.multiplier,
-                path: c_path.as_ptr(),
-            })
-            .collect();
-
-        let (mut ref_image_list, _ref_pixel_storage) = prepare_ref_images(&config.ref_images)?;
-        let num_ref_images = ref_image_list.len();
-        let ref_image_ptr = if num_ref_images > 0 {
-            ref_image_list.as_mut_ptr()
-        } else {
-            null_mut()
+            )
         };
-
-        let mut cache = config.cache.0;
-        if let Some(scm_mask) = &config.cache.1 {
-            cache.scm_mask = scm_mask.as_ptr();
+        if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+            return Err(status_error(status, "register preview callback"));
         }
-
-        let mut hires_custom_sigmas = config.hires_params.1.custom_sigmas.clone();
-        let hires = make_hires_params(
-            config.hires_params.0,
-            &config.hires_params.1,
-            config.hires_params.2.as_ref(),
-            &mut hires_custom_sigmas,
-        );
-        let image_preprocess = config.image_preprocess.clone();
-        let sd_vid_gen_params = sd_vid_gen_params_t {
-            loras: loras.as_ptr(),
-            lora_count: loras.len() as u32,
-            prompt: prompt.as_ptr(),
-            negative_prompt: config.negative_prompt.as_ptr(),
-            clip_skip: config.clip_skip as i32,
-            init_image,
-            end_image,
-            ref_images: ref_image_ptr,
-            ref_images_count: num_ref_images as i32,
-            ref_videos: if native_ref_videos.is_empty() {
-                null_mut()
-            } else {
-                native_ref_videos.as_mut_ptr()
-            },
-            ref_videos_count: native_ref_videos.len() as i32,
-            ref_audios: if native_ref_audios.is_empty() {
-                null_mut()
-            } else {
-                native_ref_audios.as_mut_ptr()
-            },
-            ref_audios_count: native_ref_audios.len() as i32,
-            control_frames: control_frames.as_mut_ptr(),
-            control_frames_size: control_frames.len() as i32,
-            width: config.width,
-            height: config.height,
-            sample_params,
-            high_noise_sample_params,
-            moe_boundary: config.moe_boundary,
-            strength: config.strength,
-            seed: config.seed,
-            video_frames: config.video_frames,
-            fps: config.fps,
-            vace_strength: config.vace_strength,
-            vae_tiling_params,
-            cache,
-            hires,
-            circular_x: model_config.circular || model_config.circular_x,
-            circular_y: model_config.circular || model_config.circular_y,
-            image_preprocess: sd_image_preprocess_params_t {
-                rules: image_preprocess.as_optional_ptr(),
-            },
-            ref_image_args: c"".as_ptr(),
-        };
-
-        let mut result_out: *mut sd_video_generation_result_t = null_mut();
-        let success = generate_video(sd_ctx, &sd_vid_gen_params, &mut result_out);
-        let generated_video = OwnedVideoGenerationResult::new(result_out);
-        let Some(generated_video) = generated_video.as_ref().filter(|_| success) else {
-            if model_config.cancel_state.mode() != GenerationCancelMode::Reset {
-                return Err(DiffusionError::Cancelled);
-            }
-            return Err(DiffusionError::Forward);
-        };
-        let (frames_out, num_frames_out) = generated_video.frames();
-        if frames_out.is_null() {
-            return Err(DiffusionError::Forward);
-        }
-        let final_frames = images_from_sd_frames(frames_out, num_frames_out);
-        if let Some(sender) = ext_sender.as_ref() {
-            let _ = sender.send(final_video_progress(final_frames, generated_video.audio()));
-        }
-        Ok(())
     }
+
+    if sender.is_some() {
+        unsafe extern "C" fn progress_callback(
+            step: ::std::os::raw::c_int,
+            steps: ::std::os::raw::c_int,
+            time: f32,
+            data: *mut ::std::os::raw::c_void,
+        ) {
+            let _ = catch_unwind(|| unsafe {
+                let sender = &*data.cast::<Option<Sender<Progress>>>();
+                if let Some(sender) = sender {
+                    let _ = sender.send(Progress { step, steps, time });
+                }
+            });
+        }
+        let sender_ptr: *mut c_void = &mut sender as *mut _ as *mut c_void;
+        unsafe { sd_set_progress_callback(Some(progress_callback), sender_ptr) };
+    } else if ext_sender.is_some() {
+        unsafe extern "C" fn ext_progress_callback(
+            step: ::std::os::raw::c_int,
+            steps: ::std::os::raw::c_int,
+            time: f32,
+            data: *mut ::std::os::raw::c_void,
+        ) {
+            let _ = catch_unwind(|| unsafe {
+                let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
+                if let Some(sender) = sender {
+                    let _ = sender.send(ExtProgress::Progress(Progress { step, steps, time }));
+                }
+            });
+        }
+        let sender_ptr: *mut c_void = &mut ext_sender as *mut _ as *mut c_void;
+        unsafe { sd_set_progress_callback(Some(ext_progress_callback), sender_ptr) };
+    }
+
+    let mut result_out = null_mut();
+    let status = unsafe { sd_generate_video(sd_ctx, opt.raw(), &mut result_out) };
+    if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+        return Err(status_error(status, "generate video"));
+    }
+    let result = NativeResult::from_raw(result_out).ok_or(DiffusionError::Forward)?;
+    let mut frames = Vec::with_capacity(result.image_count());
+    for index in 0..result.image_count() {
+        if let Some(image) = result.image(index).and_then(|view| view.into_rgb()) {
+            frames.push(image);
+        }
+    }
+    if let Some(sender) = ext_sender.as_ref() {
+        let _ = sender.send(final_video_progress(frames, result.audio()));
+    }
+
+    drop(init_tensor.take());
+    drop(end_tensor.take());
+    drop(ref_tensors);
+    drop(control_frame_tensors);
+    drop(ref_video_tensors);
+    drop(ref_video_audio_tensors);
+    drop(ref_audio_tensors);
+    drop(loras);
+    Ok(())
 }
 
-fn save_img(img: sd_image_t, path: &Path, params: Option<&str>) -> Result<(), DiffusionError> {
-    // Thx @wandbrandon
-    let Some(image) = image_from_sd_image(img) else {
-        return Err(DiffusionError::Forward);
-    };
+fn save_img(image: &RgbImage, path: &Path, params: Option<&str>) -> Result<(), DiffusionError> {
     image.save(path).map_err(DiffusionError::StoreImages)?;
     if let Some(params) = params {
         let mut metadata = Metadata::new();
@@ -3807,14 +3659,11 @@ fn save_img(img: sd_image_t, path: &Path, params: Option<&str>) -> Result<(), Di
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
-    use diffusion_rs_sys::{sd_audio_t, sd_image_t};
     use image::{DynamicImage, ImageBuffer, Rgb, Rgba};
     use std::fs;
     use std::path::PathBuf;
-    use std::ptr::{null, null_mut};
 
     use crate::{
         api::{ConfigBuilderError, ModelConfigBuilder},
@@ -3823,9 +3672,9 @@ mod tests {
 
     use super::{
         AudioBuffer, ConfigBuilder, ExtProgress, GenerationCancelMode, HiresParamsBuilder,
-        SampleMethod, SampleParamsBuilder, Scheduler, TaylorSeerCacheParamsBuilder, Upscaler,
-        VideoConfigBuilder, audio_from_sd_audio, final_video_progress, gen_img,
-        image_from_sd_image, image_preprocess_rules, images_from_sd_frames,
+        SampleMethod, SampleParamsBuilder, Scheduler, TaylorSeerCacheParamsBuilder, Tensor,
+        Upscaler, VideoConfigBuilder, final_video_progress, gen_img, image_preprocess_rules,
+        preview_images,
     };
 
     #[test]
@@ -3949,6 +3798,7 @@ mod tests {
             .hires_params(Upscaler::SD_HIRES_UPSCALER_LATENT, hires.clone(), None)
             .build()
             .unwrap();
+        model_config.ctx_opt().unwrap();
 
         assert_eq!(
             PathBuf::from(&model_config.audio_vae),
@@ -4063,12 +3913,55 @@ mod tests {
     }
 
     #[test]
+    fn test_default_option_keys_are_accepted() {
+        let hires = HiresParamsBuilder::default().build().unwrap();
+        let model_config = ModelConfigBuilder::default()
+            .model(PathBuf::from("./test.ckpt"))
+            .build()
+            .unwrap();
+
+        model_config.ctx_opt().unwrap();
+
+        let image_opt = super::Opt::image().unwrap();
+        super::apply_sample_params(
+            &image_opt,
+            &SampleParamsBuilder::default().build().unwrap(),
+            "sample",
+            &super::CLibString::default(),
+            0,
+            f32::INFINITY,
+            Scheduler::SCHEDULER_COUNT,
+            false,
+        )
+        .unwrap();
+        super::apply_cache_params(&image_opt, &super::CacheParams::default(), None).unwrap();
+        super::apply_hires_params(&image_opt, Upscaler::SD_HIRES_UPSCALER_NONE, &hires, None)
+            .unwrap();
+        super::apply_tiling_params(&image_opt, &model_config).unwrap();
+
+        let video_opt = super::Opt::video().unwrap();
+        super::apply_sample_params(
+            &video_opt,
+            &SampleParamsBuilder::default().build().unwrap(),
+            "high_noise_sample",
+            &super::CLibString::default(),
+            0,
+            f32::INFINITY,
+            Scheduler::SCHEDULER_COUNT,
+            true,
+        )
+        .unwrap();
+        super::apply_hires_params(&video_opt, Upscaler::SD_HIRES_UPSCALER_NONE, &hires, None)
+            .unwrap();
+    }
+
+    #[test]
     fn test_image_preprocess_rules_build() {
         use super::CLibString;
 
         // Empty rules and no canny fall back to the upstream input presets (NULL).
         let empty = image_preprocess_rules(&CLibString::default(), false);
-        assert!(empty.as_optional_ptr().is_null());
+        assert!(empty.is_empty());
 
         // The legacy canny flag becomes an explicit init rule.
         let canny = image_preprocess_rules(&CLibString::default(), true);
@@ -4164,115 +4057,29 @@ mod tests {
     }
 
     #[test]
-    fn test_images_from_sd_frames() {
-        let mut pixels_a = vec![255, 0, 0, 0, 255, 0];
-        let mut pixels_b = vec![0, 0, 255, 255, 255, 0];
-        let mut frames = vec![
-            sd_image_t {
-                width: 2,
-                height: 1,
-                channel: 3,
-                data: pixels_a.as_mut_ptr(),
-            },
-            sd_image_t {
-                width: 2,
-                height: 1,
-                channel: 3,
-                data: pixels_b.as_mut_ptr(),
-            },
-        ];
+    fn test_preview_images_from_tensors() {
+        let frame_a = Tensor::from_rgb(&ImageBuffer::from_pixel(2, 1, Rgb([255u8, 0, 0]))).unwrap();
+        let frame_b = Tensor::from_rgb(&ImageBuffer::from_pixel(2, 1, Rgb([0u8, 0, 255]))).unwrap();
+        let frames = [frame_a.raw(), frame_b.raw()];
 
-        let images = images_from_sd_frames(frames.as_mut_ptr(), frames.len() as i32);
+        let images = preview_images(frames.as_ptr(), frames.len() as i32);
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].get_pixel(0, 0).0, [255, 0, 0]);
-        assert_eq!(images[1].get_pixel(1, 0).0, [255, 255, 0]);
+        assert_eq!(images[1].get_pixel(0, 0).0, [0, 0, 255]);
     }
 
     #[test]
-    fn test_image_from_sd_image_rejects_null_data() {
-        let image = sd_image_t {
-            width: 1,
-            height: 1,
-            channel: 3,
-            data: null_mut(),
-        };
-
-        assert!(image_from_sd_image(image).is_none());
-    }
-
-    #[test]
-    fn test_image_from_sd_image_drops_alpha_channel() {
-        // Qwen Image 2.1 decodes to RGBA; the alpha channel must not shift the RGB pixels.
-        let mut pixels = vec![
-            255, 0, 0, 255, // red, opaque
-            0, 255, 0, 128, // green, half transparent
-        ];
-        let image = sd_image_t {
-            width: 2,
-            height: 1,
-            channel: 4,
-            data: pixels.as_mut_ptr(),
-        };
-
-        let converted = image_from_sd_image(image).expect("RGBA image should convert");
-        assert_eq!(converted.get_pixel(0, 0).0, [255, 0, 0]);
-        assert_eq!(converted.get_pixel(1, 0).0, [0, 255, 0]);
-    }
-
-    #[test]
-    fn test_image_from_sd_image_expands_grayscale() {
-        let mut pixels = vec![10, 200];
-        let image = sd_image_t {
-            width: 2,
-            height: 1,
-            channel: 1,
-            data: pixels.as_mut_ptr(),
-        };
-
-        let converted = image_from_sd_image(image).expect("grayscale image should convert");
-        assert_eq!(converted.get_pixel(0, 0).0, [10, 10, 10]);
-        assert_eq!(converted.get_pixel(1, 0).0, [200, 200, 200]);
-    }
-
-    #[test]
-    fn test_image_from_sd_image_rejects_unsupported_channels() {
-        let mut pixels = vec![0u8; 4];
-        let image = sd_image_t {
-            width: 1,
-            height: 1,
-            channel: 2,
-            data: pixels.as_mut_ptr(),
-        };
-
-        assert!(image_from_sd_image(image).is_none());
-    }
-
-    #[test]
-    fn test_audio_from_sd_audio() {
-        let mut samples = vec![0.25, -0.25, 0.5, -0.5];
-        let audio = sd_audio_t {
-            sample_rate: 44_100,
-            channels: 2,
-            sample_count: 2,
-            data: samples.as_mut_ptr(),
-        };
-
-        let owned = audio_from_sd_audio(&audio).unwrap();
-        assert_eq!(
-            owned,
-            AudioBuffer {
-                sample_rate: 44_100,
-                channels: 2,
-                samples,
-            }
-        );
+    fn test_preview_images_rejects_null_data() {
+        assert!(preview_images(std::ptr::null(), 1).is_empty());
+        let frames = [std::ptr::null()];
+        assert!(preview_images(frames.as_ptr(), 1).is_empty());
     }
 
     #[test]
     fn test_final_video_progress_without_audio() {
         let frame = ImageBuffer::from_pixel(1, 1, Rgb([10u8, 20, 30]));
 
-        match final_video_progress(vec![frame], null()) {
+        match final_video_progress(vec![frame], None) {
             ExtProgress::FinalFrames(frames) => {
                 assert_eq!(frames.len(), 1);
                 assert_eq!(frames[0].get_pixel(0, 0).0, [10, 20, 30]);
@@ -4285,15 +4092,14 @@ mod tests {
     fn test_final_video_progress_with_audio() {
         let frame_a = ImageBuffer::from_pixel(1, 1, Rgb([1u8, 2, 3]));
         let frame_b = ImageBuffer::from_pixel(1, 1, Rgb([4u8, 5, 6]));
-        let mut samples = vec![0.1, 0.2, 0.3, 0.4];
-        let audio = sd_audio_t {
+        let samples = vec![0.1, 0.2, 0.3, 0.4];
+        let audio = AudioBuffer {
             sample_rate: 48_000,
             channels: 2,
-            sample_count: 2,
-            data: samples.as_mut_ptr(),
+            samples: samples.clone(),
         };
 
-        match final_video_progress(vec![frame_a, frame_b], &audio) {
+        match final_video_progress(vec![frame_a, frame_b], Some(audio)) {
             ExtProgress::FinalFramesWithAudio(frames, audio) => {
                 assert_eq!(frames.len(), 2);
                 assert_eq!(frames[0].get_pixel(0, 0).0, [1, 2, 3]);
