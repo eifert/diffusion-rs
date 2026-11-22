@@ -54,19 +54,37 @@ fn main() {
 
     // Configure cmake for building
     let mut config = Config::new(&diffusion_root);
-
+    let debug = false;
     if target.contains("msvc") {
         config.generator("Ninja");
-        config.define("CMAKE_BUILD_TYPE", "Release");
+        if debug {
+            config.define("CMAKE_BUILD_TYPE", "Debug");
+            // Rust's std links against the release CRT (/MD), so the native
+            // libraries must use it too. CMake's Debug configuration defaults to
+            // /MDd, and the resulting objects reference debug-only CRT symbols
+            // (_CrtDbgReport, _calloc_dbg, _malloc_dbg, _free_dbg) that the final
+            // link never pulls in. Keep the Debug build type (so -O0 -g and no
+            // NDEBUG) but swap the runtime library back to the release CRT.
+            let debug_flags = "-O0 -g -Xclang -gcodeview -D_DLL -D_MT -Xclang --dependent-lib=msvcrt";
+            config.define("CMAKE_C_FLAGS_DEBUG", debug_flags);
+            config.define("CMAKE_CXX_FLAGS_DEBUG", debug_flags);
+        } else {
+            config.define("CMAKE_BUILD_TYPE", "Release");
+        }
         config.define("CMAKE_C_COMPILER", "cl.exe");
         config.define("CMAKE_CXX_COMPILER", "cl.exe");
         config.define("CMAKE_CXX_FLAGS", "'/bigobj'");
+
     }
     config
-        .profile("Release")
+        .profile(if debug { "Debug" } else { "Release" })
         .define("SD_BUILD_SHARED_LIBS", "OFF")
         .define("SD_BUILD_EXAMPLES", "OFF")
         .define("SD_BUILD_SERVER", "OFF")
+        // The web UI lives in an uninitialized git submodule, so the frontend
+        // directory exists but is empty. pnpm would then fail with
+        // ERR_PNPM_NO_PKG_MANIFEST. The Rust bindings don't need the UI.
+        .define("SD_SERVER_BUILD_FRONTEND", "OFF")
         .define("GGML_OPENMP", "OFF")
         .define("SD_WEBP", "OFF")
         .define("SD_WEBM", "OFF")
@@ -128,6 +146,7 @@ fn main() {
     {
         println!("cargo:rerun-if-env-changed=HIP_PATH");
         println!("cargo:rustc-link-lib=hipblas");
+        println!("cargo:rustc-link-lib=hipblaslt");
         println!("cargo:rustc-link-lib=rocblas");
         println!("cargo:rustc-link-lib=amdhip64");
 
