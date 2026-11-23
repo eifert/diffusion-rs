@@ -11,6 +11,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Instant;
 
 use chrono::Local;
 use derive_builder::Builder;
@@ -25,6 +26,7 @@ use diffusion_rs_sys::sd_ctx_supports_video_generation;
 use diffusion_rs_sys::sd_embedding_t;
 use diffusion_rs_sys::sd_generate_image;
 use diffusion_rs_sys::sd_generate_video;
+use diffusion_rs_sys::sd_generation_progress_t;
 use diffusion_rs_sys::sd_log_level_t;
 use diffusion_rs_sys::sd_lora_apply_mode_name;
 use diffusion_rs_sys::sd_lora_t;
@@ -32,9 +34,9 @@ use diffusion_rs_sys::sd_prediction_name;
 use diffusion_rs_sys::sd_rng_type_name;
 use diffusion_rs_sys::sd_sample_method_name;
 use diffusion_rs_sys::sd_scheduler_name;
+use diffusion_rs_sys::sd_set_generation_progress_callback;
 use diffusion_rs_sys::sd_set_log_callback;
 use diffusion_rs_sys::sd_set_preview_callback;
-use diffusion_rs_sys::sd_set_progress_callback;
 use diffusion_rs_sys::sd_tensor_t;
 use diffusion_rs_sys::sd_type_name;
 use diffusion_rs_sys::sd_upscale;
@@ -605,11 +607,16 @@ pub fn clear_sd_logger() {
 }
 
 #[allow(unused)]
-#[derive(Debug)]
-/// Progress message returned fron [gen_img_with_progress]
+#[derive(Debug, Clone, PartialEq)]
+/// Progress event returned from [gen_img_with_progress], [gen_video_with_progress],
+/// [gen_img_with_ext_progress], and [gen_video_with_ext_progress].
 pub struct Progress {
-    pub step: i32,
-    pub steps: i32,
+    pub stage: String,
+    pub detail: String,
+    pub unit: String,
+    pub sample_pass: i32,
+    pub completed: i64,
+    pub total: Option<i64>,
     pub time: f32,
 }
 
@@ -3117,28 +3124,130 @@ pub fn gen_img(config: &Config, model_config: &mut ModelConfig) -> Result<(), Di
     gen_img_maybe_progress(config, model_config, None, None)
 }
 
+enum ProgressSink {
+    Simple(Sender<Progress>),
+    Ext(Sender<ExtProgress>),
+}
+
+struct GenerationProgressState {
+    sink: ProgressSink,
+    last_event: Option<Instant>,
+}
+
+struct GenerationCallbacksGuard {
+    sd_ctx: *mut sd_ctx_t,
+    progress_state: Option<Box<GenerationProgressState>>,
+}
+
+impl GenerationCallbacksGuard {
+    fn new(sd_ctx: *mut sd_ctx_t) -> Self {
+        Self {
+            sd_ctx,
+            progress_state: None,
+        }
+    }
+
+    fn register_progress(
+        &mut self,
+        sender: Option<&Sender<Progress>>,
+        ext_sender: Option<&Sender<ExtProgress>>,
+    ) {
+        let sink = if let Some(sender) = sender {
+            ProgressSink::Simple(sender.clone())
+        } else if let Some(ext_sender) = ext_sender {
+            ProgressSink::Ext(ext_sender.clone())
+        } else {
+            return;
+        };
+
+        unsafe extern "C" fn generation_progress_callback(
+            progress: *const sd_generation_progress_t,
+            data: *mut c_void,
+        ) {
+            let _ = catch_unwind(|| unsafe {
+                if progress.is_null() || data.is_null() {
+                    return;
+                }
+                let state = &mut *data.cast::<GenerationProgressState>();
+                let event = generation_progress_from_raw(&*progress, &mut state.last_event);
+                match &state.sink {
+                    ProgressSink::Simple(sender) => {
+                        let _ = sender.send(event);
+                    }
+                    ProgressSink::Ext(sender) => {
+                        let _ = sender.send(ExtProgress::Progress(event));
+                    }
+                }
+            });
+        }
+
+        let mut state = Box::new(GenerationProgressState {
+            sink,
+            last_event: None,
+        });
+        let state_ptr = (&mut *state as *mut GenerationProgressState).cast::<c_void>();
+        self.progress_state = Some(state);
+        unsafe {
+            sd_set_generation_progress_callback(
+                self.sd_ctx,
+                Some(generation_progress_callback),
+                state_ptr,
+            );
+        }
+    }
+}
+
+impl Drop for GenerationCallbacksGuard {
+    fn drop(&mut self) {
+        unsafe {
+            sd_set_generation_progress_callback(self.sd_ctx, None, null_mut());
+            sd_set_preview_callback(None, c"none".as_ptr(), 1, false, false, null_mut());
+        }
+    }
+}
+
+unsafe fn c_str_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+unsafe fn generation_progress_from_raw(
+    raw: &sd_generation_progress_t,
+    last_event: &mut Option<Instant>,
+) -> Progress {
+    let now = Instant::now();
+    let time = last_event
+        .replace(now)
+        .map_or(0.0, |prev| now.duration_since(prev).as_secs_f32());
+    Progress {
+        stage: unsafe { c_str_to_string(raw.stage) },
+        detail: unsafe { c_str_to_string(raw.detail) },
+        unit: unsafe { c_str_to_string(raw.unit) },
+        sample_pass: raw.sample_pass,
+        completed: raw.completed,
+        total: (raw.total > 0).then_some(raw.total),
+        time,
+    }
+}
+
 fn gen_img_maybe_progress(
     config: &Config,
     model_config: &mut ModelConfig,
-    mut sender: Option<Sender<Progress>>,
+    sender: Option<Sender<Progress>>,
     mut ext_sender: Option<Sender<ExtProgress>>,
 ) -> Result<(), DiffusionError> {
     let files = output_files(config.output.as_deref(), config.batch_count);
-    struct ScopeGuard;
-    impl Drop for ScopeGuard {
-        fn drop(&mut self) {
-            unsafe {
-                sd_set_progress_callback(None, null_mut());
-                sd_set_preview_callback(None, c"none".as_ptr(), 1, false, false, null_mut());
-            }
-        }
-    }
-    let _guard = ScopeGuard;
 
     let has_init_image = config.init_img.is_present();
     let has_mask_image = config.mask_img.is_present();
 
     let sd_ctx = unsafe { model_config.diffusion_ctx()? };
+    let mut _guard = GenerationCallbacksGuard::new(sd_ctx);
     model_config.cancel_state.reset();
     let upscaler_ctx = unsafe { model_config.upscaler_ctx()? }.unwrap_or(null_mut());
 
@@ -3306,39 +3415,7 @@ fn gen_img_maybe_progress(
         }
     }
 
-    if sender.is_some() {
-        unsafe extern "C" fn progress_callback(
-            step: ::std::os::raw::c_int,
-            steps: ::std::os::raw::c_int,
-            time: f32,
-            data: *mut ::std::os::raw::c_void,
-        ) {
-            let _ = catch_unwind(|| unsafe {
-                let sender = &*data.cast::<Option<Sender<Progress>>>();
-                if let Some(sender) = sender {
-                    let _ = sender.send(Progress { step, steps, time });
-                }
-            });
-        }
-        let sender_ptr: *mut c_void = &mut sender as *mut _ as *mut c_void;
-        unsafe { sd_set_progress_callback(Some(progress_callback), sender_ptr) };
-    } else if ext_sender.is_some() {
-        unsafe extern "C" fn ext_progress_callback(
-            step: ::std::os::raw::c_int,
-            steps: ::std::os::raw::c_int,
-            time: f32,
-            data: *mut ::std::os::raw::c_void,
-        ) {
-            let _ = catch_unwind(|| unsafe {
-                let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
-                if let Some(sender) = sender {
-                    let _ = sender.send(ExtProgress::Progress(Progress { step, steps, time }));
-                }
-            });
-        }
-        let sender_ptr: *mut c_void = &mut ext_sender as *mut _ as *mut c_void;
-        unsafe { sd_set_progress_callback(Some(ext_progress_callback), sender_ptr) };
-    }
+    _guard.register_progress(sender.as_ref(), ext_sender.as_ref());
 
     let mut result_out = null_mut();
     let status = unsafe { sd_generate_image(sd_ctx, opt.raw(), &mut result_out) };
@@ -3389,24 +3466,14 @@ fn gen_img_maybe_progress(
 fn gen_video_maybe_progress(
     config: &VideoConfig,
     model_config: &mut ModelConfig,
-    mut sender: Option<Sender<Progress>>,
+    sender: Option<Sender<Progress>>,
     mut ext_sender: Option<Sender<ExtProgress>>,
 ) -> Result<(), DiffusionError> {
-    struct ScopeGuard;
-    impl Drop for ScopeGuard {
-        fn drop(&mut self) {
-            unsafe {
-                sd_set_progress_callback(None, null_mut());
-                sd_set_preview_callback(None, c"none".as_ptr(), 1, false, false, null_mut());
-            }
-        }
-    }
-    let _guard = ScopeGuard;
-
     let has_init_image = config.init_img.is_present();
     let has_end_image = config.end_img.is_present();
 
     let sd_ctx = unsafe { model_config.diffusion_ctx()? };
+    let mut _guard = GenerationCallbacksGuard::new(sd_ctx);
     model_config.cancel_state.reset();
 
     let opt = Opt::video()?;
@@ -3589,39 +3656,7 @@ fn gen_video_maybe_progress(
         }
     }
 
-    if sender.is_some() {
-        unsafe extern "C" fn progress_callback(
-            step: ::std::os::raw::c_int,
-            steps: ::std::os::raw::c_int,
-            time: f32,
-            data: *mut ::std::os::raw::c_void,
-        ) {
-            let _ = catch_unwind(|| unsafe {
-                let sender = &*data.cast::<Option<Sender<Progress>>>();
-                if let Some(sender) = sender {
-                    let _ = sender.send(Progress { step, steps, time });
-                }
-            });
-        }
-        let sender_ptr: *mut c_void = &mut sender as *mut _ as *mut c_void;
-        unsafe { sd_set_progress_callback(Some(progress_callback), sender_ptr) };
-    } else if ext_sender.is_some() {
-        unsafe extern "C" fn ext_progress_callback(
-            step: ::std::os::raw::c_int,
-            steps: ::std::os::raw::c_int,
-            time: f32,
-            data: *mut ::std::os::raw::c_void,
-        ) {
-            let _ = catch_unwind(|| unsafe {
-                let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
-                if let Some(sender) = sender {
-                    let _ = sender.send(ExtProgress::Progress(Progress { step, steps, time }));
-                }
-            });
-        }
-        let sender_ptr: *mut c_void = &mut ext_sender as *mut _ as *mut c_void;
-        unsafe { sd_set_progress_callback(Some(ext_progress_callback), sender_ptr) };
-    }
+    _guard.register_progress(sender.as_ref(), ext_sender.as_ref());
 
     let mut result_out = null_mut();
     let status = unsafe { sd_generate_video(sd_ctx, opt.raw(), &mut result_out) };
@@ -4110,6 +4145,47 @@ mod tests {
             }
             other => panic!("expected FinalFramesWithAudio, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_generation_progress_from_raw_maps_fields_and_nulls() {
+        use std::ptr::null;
+
+        let mut last_event = None;
+        let first = diffusion_rs_sys::sd_generation_progress_t {
+            stage: c"preparing".as_ptr(),
+            detail: null(),
+            unit: null(),
+            sample_pass: 0,
+            completed: 0,
+            total: 0,
+        };
+        let first_event = unsafe { super::generation_progress_from_raw(&first, &mut last_event) };
+        assert_eq!(first_event.stage, "preparing");
+        assert_eq!(first_event.detail, "");
+        assert_eq!(first_event.unit, "");
+        assert_eq!(first_event.sample_pass, 0);
+        assert_eq!(first_event.completed, 0);
+        assert_eq!(first_event.total, None);
+        assert_eq!(first_event.time, 0.0);
+        assert!(last_event.is_some());
+
+        let second = diffusion_rs_sys::sd_generation_progress_t {
+            stage: c"sampling".as_ptr(),
+            detail: c"high_noise".as_ptr(),
+            unit: c"steps".as_ptr(),
+            sample_pass: 2,
+            completed: 5,
+            total: 20,
+        };
+        let second_event = unsafe { super::generation_progress_from_raw(&second, &mut last_event) };
+        assert_eq!(second_event.stage, "sampling");
+        assert_eq!(second_event.detail, "high_noise");
+        assert_eq!(second_event.unit, "steps");
+        assert_eq!(second_event.sample_pass, 2);
+        assert_eq!(second_event.completed, 5);
+        assert_eq!(second_event.total, Some(20));
+        assert!(second_event.time >= 0.0);
     }
 
     #[ignore]
