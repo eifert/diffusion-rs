@@ -1878,6 +1878,8 @@ impl From<&ModelConfig> for ModelConfigBuilder {
 /// Default number of editable layers for Qwen Image Layered models, matching the
 /// stable-diffusion.cpp `ImageConfig` default.
 const DEFAULT_QWEN_IMAGE_LAYERS: i32 = 3;
+const DEFAULT_PM_STYLE_STRENGTH: f32 = 20.0;
+const DEFAULT_PULID_ID_WEIGHT: f32 = 1.0;
 
 #[derive(Builder, Debug)]
 #[builder(setter(into, strip_option), build_fn(validate = "Self::validate"))]
@@ -1939,7 +1941,7 @@ pub struct Config {
     strength: f32,
 
     /// Strength for keeping input identity (default: 20%)
-    #[builder(default = "20.0")]
+    #[builder(default = "DEFAULT_PM_STYLE_STRENGTH")]
     pm_style_strength: f32,
 
     /// Path to PuLID id embedding
@@ -1947,7 +1949,7 @@ pub struct Config {
     pulid_id_embedding: CLibPath,
 
     /// Strength of PuLID identity injection (default: 1.0)
-    #[builder(default = "1.0")]
+    #[builder(default = "DEFAULT_PULID_ID_WEIGHT")]
     pulid_id_weight: f32,
 
     /// Strength to apply Control Net (default: 0.9)
@@ -2871,26 +2873,31 @@ fn apply_sample_params(
     fallback_scheduler: Scheduler,
     high_noise: bool,
 ) -> Result<(), DiffusionError> {
+    if high_noise {
+        // stable-diffusion.cpp's options C API rejects every `high_noise_sample.*`
+        // key except `high_noise_sample.steps` as requiring an explicit DGL workflow.
+        opt.set_int(&key_with_prefix(prefix, "steps"), params.steps as i64)?;
+        return Ok(());
+    }
+
     if params.sampling_method != SampleMethod::SAMPLE_METHOD_COUNT {
         let name = sampler_name(params.sampling_method).ok_or(DiffusionError::Forward)?;
         opt.set_str(&key_with_prefix(prefix, "method"), &cstring(name))?;
     }
     opt.set_int(&key_with_prefix(prefix, "steps"), params.steps as i64)?;
     opt.set_float(&key_with_prefix(prefix, "eta"), params.eta as f64)?;
-    if !high_noise {
-        let scheduler = if params.scheduler != Scheduler::SCHEDULER_COUNT {
-            Some(params.scheduler)
-        } else if fallback_scheduler != Scheduler::SCHEDULER_COUNT {
-            Some(fallback_scheduler)
-        } else {
-            None
-        };
-        if let Some(scheduler) = scheduler {
-            let name = scheduler_name(scheduler).ok_or(DiffusionError::Forward)?;
-            opt.set_str(&key_with_prefix(prefix, "scheduler"), &cstring(name))?;
-        }
+    let scheduler = if params.scheduler != Scheduler::SCHEDULER_COUNT {
+        Some(params.scheduler)
+    } else if fallback_scheduler != Scheduler::SCHEDULER_COUNT {
+        Some(fallback_scheduler)
+    } else {
+        None
+    };
+    if let Some(scheduler) = scheduler {
+        let name = scheduler_name(scheduler).ok_or(DiffusionError::Forward)?;
+        opt.set_str(&key_with_prefix(prefix, "scheduler"), &cstring(name))?;
     }
-    if !high_noise && !params.sigmas.is_empty() {
+    if !params.sigmas.is_empty() {
         opt.set_floats(&key_with_prefix(prefix, "sigmas"), &params.sigmas)?;
     }
 
@@ -2910,32 +2917,34 @@ fn apply_sample_params(
         &key_with_prefix(prefix, "guidance.distilled_guidance"),
         params.guidance as f64,
     )?;
-    opt.set_float(
-        &key_with_prefix(prefix, "guidance.slg.scale"),
-        params.slg_scale as f64,
-    )?;
-    if !params.skip_layer.is_empty() {
-        opt.set_ints(
-            &key_with_prefix(prefix, "guidance.slg.layers"),
-            &params.skip_layer,
+    // `sample.guidance.slg.*` is rejected by the options C API outside DGL
+    // workflows, so omit it when SLG is disabled (`slg_scale == 0.0`).
+    if params.slg_scale != 0.0 {
+        opt.set_float(
+            &key_with_prefix(prefix, "guidance.slg.scale"),
+            params.slg_scale as f64,
+        )?;
+        if !params.skip_layer.is_empty() {
+            opt.set_ints(
+                &key_with_prefix(prefix, "guidance.slg.layers"),
+                &params.skip_layer,
+            )?;
+        }
+        opt.set_float(
+            &key_with_prefix(prefix, "guidance.slg.layer_start"),
+            params.skip_layer_start as f64,
+        )?;
+        opt.set_float(
+            &key_with_prefix(prefix, "guidance.slg.layer_end"),
+            params.skip_layer_end as f64,
         )?;
     }
-    opt.set_float(
-        &key_with_prefix(prefix, "guidance.slg.layer_start"),
-        params.skip_layer_start as f64,
-    )?;
-    opt.set_float(
-        &key_with_prefix(prefix, "guidance.slg.layer_end"),
-        params.skip_layer_end as f64,
-    )?;
 
-    if !high_noise {
-        if shifted_timestep != 0 {
-            opt.set_int("sample.shifted_timestep", shifted_timestep as i64)?;
-        }
-        if flow_shift.is_finite() {
-            opt.set_float("sample.flow_shift", flow_shift as f64)?;
-        }
+    if shifted_timestep != 0 {
+        opt.set_int("sample.shifted_timestep", shifted_timestep as i64)?;
+    }
+    if flow_shift.is_finite() {
+        opt.set_float("sample.flow_shift", flow_shift as f64)?;
     }
     if !extra_args.is_empty() {
         opt.set_str(&key_with_prefix(prefix, "args"), extra_args.as_c_str())?;
@@ -3269,9 +3278,18 @@ fn gen_img_maybe_progress(
         opt.set_int("qwen_image_layers", config.qwen_image_layers as i64)?;
     }
     opt.set_float("control_strength", config.control_strength as f64)?;
-    opt.set_float("photomaker.style_strength", config.pm_style_strength as f64)?;
+    if !model_config.photo_maker.is_empty()
+        || config.pm_style_strength != DEFAULT_PM_STYLE_STRENGTH
+    {
+        opt.set_float("photomaker.style_strength", config.pm_style_strength as f64)?;
+    }
     set_optional_path(&opt, "pulid.id_embedding_path", &config.pulid_id_embedding)?;
-    opt.set_float("pulid.id_weight", config.pulid_id_weight as f64)?;
+    if !config.pulid_id_embedding.is_empty()
+        || !model_config.pulid_weights.is_empty()
+        || config.pulid_id_weight != DEFAULT_PULID_ID_WEIGHT
+    {
+        opt.set_float("pulid.id_weight", config.pulid_id_weight as f64)?;
+    }
     opt.set_bool(
         "circular_x",
         model_config.circular || model_config.circular_x,
