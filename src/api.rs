@@ -1149,16 +1149,18 @@ pub struct ModelConfig {
     #[builder(default = "false")]
     offload_params_to_cpu: bool,
 
-    /// Maximum VRAM budget in GiB for graph-cut segmented execution. 0 disables graph splitting; -1 auto-detects free VRAM minus 1 GiB
-    #[builder(default = "-1.0")]
+    /// Optional per-device VRAM budget in GiB for managed weights, runner buffers, and idle backend buffers.
+    /// 0 (default) uses live free VRAM without an explicit budget; a positive value caps managed VRAM;
+    /// a negative value reserves that many GiB of free VRAM.
+    #[builder(default = "0.0")]
     max_vram: f32,
 
     /// Maximum VRAM assignment spec, overriding max_vram when set
     #[builder(default = "CLibString::default()")]
     max_vram_spec: CLibString,
 
-    /// Enable layer streaming when max_vram is used
-    #[builder(default = "false")]
+    /// Enable asynchronous next-segment weight prefetch during segmented execution (default: true).
+    #[builder(default = "true")]
     stream_layers: bool,
 
     /// Load all parameters eagerly when creating the model context.
@@ -1420,8 +1422,8 @@ pub struct ModelConfig {
     #[builder(default = "CLibString::default()")]
     split_mode: CLibString,
 
-    /// Automatically fit model execution to available device memory.
-    #[builder(default = "false")]
+    /// Automatically fit model execution to available device memory (default: true).
+    #[builder(default = "true")]
     auto_fit: bool,
 
     /// Comma-separated RPC server list
@@ -1639,10 +1641,12 @@ impl ModelConfig {
             .collect();
         let backend = prepend_backend_assignment(&self.backend, &runtime_assignments);
         let params_backend = prepend_backend_assignment(&self.params_backend, &params_assignments);
-        let max_vram = if self.max_vram_spec.is_empty() {
-            CLibString::from(self.max_vram.to_string())
+        let max_vram = if !self.max_vram_spec.is_empty() {
+            Some(self.max_vram_spec.clone())
+        } else if self.max_vram != 0.0 {
+            Some(CLibString::from(self.max_vram.to_string()))
         } else {
-            self.max_vram_spec.clone()
+            None
         };
         let compatibility_model_args = [
             format!("chroma_use_dit_mask={}", !self.chroma_disable_dit_mask),
@@ -1719,7 +1723,9 @@ impl ModelConfig {
         {
             opt.set_str("vae_format", &cstring(vae_format))?;
         }
-        opt.set_str("max_vram", max_vram.as_c_str())?;
+        if let Some(max_vram) = &max_vram {
+            opt.set_str("max_vram", max_vram.as_c_str())?;
+        }
         // Upstream replaced stream_layers with automatic layer streaming under
         // max_vram; disable_prefetch only turns off the async next-segment
         // prefetch. Keep the old builder flag working as an on/off switch.
@@ -4297,5 +4303,21 @@ mod tests {
             .unwrap();
 
         gen_img(&config3, &mut model_config).unwrap();
+    }
+
+    #[test]
+    fn test_model_config_upstream_vram_defaults() {
+        let model_config = ModelConfigBuilder::default()
+            .model(PathBuf::from("./test.ckpt"))
+            .build()
+            .unwrap();
+
+        assert!(model_config.auto_fit);
+        assert_eq!(model_config.max_vram, 0.0);
+        assert!(model_config.max_vram_spec.is_empty());
+        assert!(model_config.stream_layers);
+        assert!(!model_config.eager_load);
+        assert!(!model_config.enable_mmap);
+        model_config.ctx_opt().unwrap();
     }
 }
