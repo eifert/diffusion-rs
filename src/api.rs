@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::path::PathBuf;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::Sender;
@@ -21,22 +21,26 @@ use diffusion_rs_sys::sd_cancel_generation;
 use diffusion_rs_sys::sd_cancel_mode_t;
 use diffusion_rs_sys::sd_ctx_create;
 use diffusion_rs_sys::sd_ctx_free;
+use diffusion_rs_sys::sd_ctx_set_progress_callback;
 use diffusion_rs_sys::sd_ctx_supports_image_generation;
 use diffusion_rs_sys::sd_ctx_supports_video_generation;
 use diffusion_rs_sys::sd_embedding_t;
 use diffusion_rs_sys::sd_generate_image;
 use diffusion_rs_sys::sd_generate_video;
 use diffusion_rs_sys::sd_generation_progress_t;
+use diffusion_rs_sys::sd_loading_progress_t;
 use diffusion_rs_sys::sd_log_level_t;
 use diffusion_rs_sys::sd_lora_apply_mode_name;
 use diffusion_rs_sys::sd_lora_t;
 use diffusion_rs_sys::sd_prediction_name;
+use diffusion_rs_sys::sd_preview_options_t;
+use diffusion_rs_sys::sd_progress_frames_t;
+use diffusion_rs_sys::sd_progress_options_t;
 use diffusion_rs_sys::sd_rng_type_name;
 use diffusion_rs_sys::sd_sample_method_name;
+use diffusion_rs_sys::sd_sampling_progress_t;
 use diffusion_rs_sys::sd_scheduler_name;
-use diffusion_rs_sys::sd_set_generation_progress_callback;
 use diffusion_rs_sys::sd_set_log_callback;
-use diffusion_rs_sys::sd_set_preview_callback;
 use diffusion_rs_sys::sd_tensor_t;
 use diffusion_rs_sys::sd_type_name;
 use diffusion_rs_sys::sd_upscale;
@@ -606,6 +610,37 @@ pub fn clear_sd_logger() {
     }
 }
 
+/// Sampling-stage progress payload reported by `stable-diffusion.cpp`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplingProgress {
+    /// 1-based sampling pass counter within the current request (continues across batch images).
+    pub sample_pass: i32,
+    /// Duration of the completed logical step in seconds (`0.0` at the start of a pass).
+    pub step_seconds: f32,
+    /// Denoised preview frames decoded for this step (empty if not requested or not emitted).
+    pub denoised: Vec<RgbImage>,
+    /// Noisy preview frames decoded for this step (empty if not requested or not emitted).
+    pub noisy: Vec<RgbImage>,
+}
+
+/// Weight-loading progress payload reported by `stable-diffusion.cpp`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadingProgress {
+    /// Total bytes processed so far.
+    pub bytes_processed: u64,
+    /// Elapsed loading time in seconds.
+    pub elapsed_seconds: f32,
+}
+
+/// Stage-specific payload attached to a [Progress] event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProgressStageData {
+    /// Payload for `"sampling"` progress events.
+    Sampling(SamplingProgress),
+    /// Payload for counted `"loading"` progress events.
+    Loading(LoadingProgress),
+}
+
 #[allow(unused)]
 #[derive(Debug, Clone, PartialEq)]
 /// Progress event returned from [gen_img_with_progress], [gen_video_with_progress],
@@ -614,10 +649,37 @@ pub struct Progress {
     pub stage: String,
     pub detail: String,
     pub unit: String,
-    pub sample_pass: i32,
     pub completed: i64,
     pub total: Option<i64>,
+    /// Elapsed seconds for this event (`step_seconds` for sampling, `elapsed_seconds` for
+    /// counted loading, or the wall-clock delta since the previous event otherwise).
     pub time: f32,
+    /// Optional stage-specific payload (`Some(ProgressStageData::Sampling(..))` for `"sampling"`,
+    /// `Some(ProgressStageData::Loading(..))` for counted `"loading"`, `None` otherwise).
+    pub stage_data: Option<ProgressStageData>,
+}
+
+impl Progress {
+    /// Returns the sampling payload if this is a `"sampling"` event with stage data.
+    pub fn sampling(&self) -> Option<&SamplingProgress> {
+        match &self.stage_data {
+            Some(ProgressStageData::Sampling(sampling)) => Some(sampling),
+            _ => None,
+        }
+    }
+
+    /// Returns the loading payload if this is a counted `"loading"` event with stage data.
+    pub fn loading(&self) -> Option<&LoadingProgress> {
+        match &self.stage_data {
+            Some(ProgressStageData::Loading(loading)) => Some(loading),
+            _ => None,
+        }
+    }
+
+    /// Returns the 1-based sampling pass number if this is a sampling event.
+    pub fn sample_pass(&self) -> Option<i32> {
+        self.sampling().map(|sampling| sampling.sample_pass)
+    }
 }
 
 #[allow(unused)]
@@ -1923,13 +1985,27 @@ pub struct Config {
     #[builder(default = "PreviewType::PREVIEW_NONE")]
     preview_mode: PreviewType,
 
+    /// Enables previewing denoised outputs of the model.
+    /// When unset (`None`), defaults to `!preview_noisy`. Set to `true` alongside
+    /// `preview_noisy(true)` to emit both denoised and noisy preview frames.
+    #[builder(default = "None")]
+    preview_denoised: Option<bool>,
+
     /// Enables previewing noisy inputs of the models rather than the denoised outputs
     #[builder(default = "false")]
     preview_noisy: bool,
 
-    /// Interval in denoising steps between consecutive updates of the image preview file (default is 1, meaning updating at every step)
+    /// Interval in denoising steps between consecutive preview updates (default is 1).
+    /// Positive `N` previews every `N`th logical step, negative `-N` previews only
+    /// logical step `N`, and `0` previews the final step of the first sampling pass.
     #[builder(default = "1")]
     preview_interval: i32,
+
+    /// Controls `stable-diffusion.cpp`'s built-in console progress bar.
+    /// When unset (`None`), built-in console progress is disabled if a progress channel
+    /// is registered and enabled otherwise.
+    #[builder(default = "None")]
+    console_progress: Option<bool>,
 
     /// The prompt to render
     prompt: String,
@@ -2038,13 +2114,27 @@ pub struct VideoConfig {
     #[builder(default = "PreviewType::PREVIEW_NONE")]
     preview_mode: PreviewType,
 
+    /// Enables previewing denoised outputs of the model.
+    /// When unset (`None`), defaults to `!preview_noisy`. Set to `true` alongside
+    /// `preview_noisy(true)` to emit both denoised and noisy preview frames.
+    #[builder(default = "None")]
+    preview_denoised: Option<bool>,
+
     /// Enables previewing noisy inputs of the models rather than the denoised outputs
     #[builder(default = "false")]
     preview_noisy: bool,
 
-    /// Interval in denoising steps between consecutive preview updates
+    /// Interval in denoising steps between consecutive preview updates (default is 1).
+    /// Positive `N` previews every `N`th logical step, negative `-N` previews only
+    /// logical step `N`, and `0` previews the final step of the first sampling pass.
     #[builder(default = "1")]
     preview_interval: i32,
+
+    /// Controls `stable-diffusion.cpp`'s built-in console progress bar.
+    /// When unset (`None`), built-in console progress is disabled if a progress channel
+    /// is registered and enabled otherwise.
+    #[builder(default = "None")]
+    console_progress: Option<bool>,
 
     /// The prompt to render
     prompt: String,
@@ -2678,6 +2768,12 @@ impl From<&Config> for ConfigBuilder {
         if let Some(preview_output) = &value.preview_output {
             builder.preview_output(preview_output.clone());
         }
+        if let Some(preview_denoised) = value.preview_denoised {
+            builder.preview_denoised(preview_denoised);
+        }
+        if let Some(console_progress) = value.console_progress {
+            builder.console_progress(console_progress);
+        }
         builder
     }
 }
@@ -2713,6 +2809,12 @@ impl From<VideoConfig> for VideoConfigBuilder {
                 hires_path.as_deref(),
             )
             .cache(value.cache.clone());
+        if let Some(preview_denoised) = value.preview_denoised {
+            builder.preview_denoised(preview_denoised);
+        }
+        if let Some(console_progress) = value.console_progress {
+            builder.console_progress(console_progress);
+        }
         builder
     }
 }
@@ -3139,18 +3241,37 @@ pub fn gen_img(config: &Config, model_config: &mut ModelConfig) -> Result<(), Di
     gen_img_maybe_progress(config, model_config, None, None)
 }
 
+fn progress_frames(frames: &sd_progress_frames_t) -> Vec<RgbImage> {
+    preview_images(frames.frames, frames.frame_count)
+}
+
 enum ProgressSink {
+    None,
     Simple(Sender<Progress>),
     Ext(Sender<ExtProgress>),
 }
 
+struct ProgressRegistration<'a> {
+    sender: Option<&'a Sender<Progress>>,
+    ext_sender: Option<&'a Sender<ExtProgress>>,
+    preview_output: Option<&'a Path>,
+    preview_mode: PreviewType,
+    preview_interval: i32,
+    preview_denoised: Option<bool>,
+    preview_noisy: bool,
+    console_progress: Option<bool>,
+}
+
 struct GenerationProgressState {
     sink: ProgressSink,
+    preview_output: Option<PathBuf>,
+    prefer_noisy_preview_output: bool,
     last_event: Option<Instant>,
 }
 
 struct GenerationCallbacksGuard {
     sd_ctx: *mut sd_ctx_t,
+    registered: bool,
     progress_state: Option<Box<GenerationProgressState>>,
 }
 
@@ -3158,21 +3279,37 @@ impl GenerationCallbacksGuard {
     fn new(sd_ctx: *mut sd_ctx_t) -> Self {
         Self {
             sd_ctx,
+            registered: false,
             progress_state: None,
         }
     }
 
-    fn register_progress(
-        &mut self,
-        sender: Option<&Sender<Progress>>,
-        ext_sender: Option<&Sender<ExtProgress>>,
-    ) {
-        let sink = if let Some(sender) = sender {
+    fn register_progress(&mut self, reg: ProgressRegistration<'_>) -> Result<(), DiffusionError> {
+        let has_channel = reg.sender.is_some() || reg.ext_sender.is_some();
+        let preview_enabled = reg.preview_mode != PreviewType::PREVIEW_NONE
+            && (has_channel || reg.preview_output.is_some());
+        let console_progress = reg.console_progress.unwrap_or(!has_channel);
+        if !has_channel && !preview_enabled && console_progress {
+            return Ok(());
+        }
+
+        let sink = if let Some(sender) = reg.sender {
             ProgressSink::Simple(sender.clone())
-        } else if let Some(ext_sender) = ext_sender {
+        } else if let Some(ext_sender) = reg.ext_sender {
             ProgressSink::Ext(ext_sender.clone())
         } else {
-            return;
+            ProgressSink::None
+        };
+
+        let preview_denoised = if preview_enabled {
+            reg.preview_denoised.unwrap_or(!reg.preview_noisy)
+        } else {
+            false
+        };
+        let preview_noisy = if preview_enabled {
+            reg.preview_noisy
+        } else {
+            false
         };
 
         unsafe extern "C" fn generation_progress_callback(
@@ -3185,38 +3322,85 @@ impl GenerationCallbacksGuard {
                 }
                 let state = &mut *data.cast::<GenerationProgressState>();
                 let event = generation_progress_from_raw(&*progress, &mut state.last_event);
+                if let Some(path) = &state.preview_output
+                    && let Some(sampling) = event.sampling()
+                {
+                    let frame = if state.prefer_noisy_preview_output {
+                        sampling.noisy.first().or_else(|| sampling.denoised.first())
+                    } else {
+                        sampling.denoised.first().or_else(|| sampling.noisy.first())
+                    };
+                    if let Some(image) = frame {
+                        let _ = image.save(path);
+                    }
+                }
                 match &state.sink {
+                    ProgressSink::None => {}
                     ProgressSink::Simple(sender) => {
                         let _ = sender.send(event);
                     }
                     ProgressSink::Ext(sender) => {
+                        let (denoised, noisy) = event
+                            .sampling()
+                            .map(|sampling| (sampling.denoised.clone(), sampling.noisy.clone()))
+                            .unwrap_or_default();
                         let _ = sender.send(ExtProgress::Progress(event));
+                        if !denoised.is_empty() {
+                            let _ = sender.send(ExtProgress::PreviewFrames(denoised));
+                        }
+                        if !noisy.is_empty() {
+                            let _ = sender.send(ExtProgress::PreviewFrames(noisy));
+                        }
                     }
                 }
             });
         }
 
+        let mode = cstring(if preview_enabled {
+            preview_mode_wire_name(reg.preview_mode)
+        } else {
+            "none"
+        });
+        let options = sd_progress_options_t {
+            console_progress,
+            preview: sd_preview_options_t {
+                mode: mode.as_ptr(),
+                interval: reg.preview_interval,
+                denoised: preview_denoised,
+                noisy: preview_noisy,
+            },
+        };
+
         let mut state = Box::new(GenerationProgressState {
             sink,
+            preview_output: reg.preview_output.map(Path::to_path_buf),
+            prefer_noisy_preview_output: !preview_denoised && preview_noisy,
             last_event: None,
         });
         let state_ptr = (&mut *state as *mut GenerationProgressState).cast::<c_void>();
-        self.progress_state = Some(state);
-        unsafe {
-            sd_set_generation_progress_callback(
+        let status = unsafe {
+            sd_ctx_set_progress_callback(
                 self.sd_ctx,
                 Some(generation_progress_callback),
                 state_ptr,
-            );
+                &options,
+            )
+        };
+        if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+            return Err(status_error(status, "register progress callback"));
         }
+        self.progress_state = Some(state);
+        self.registered = true;
+        Ok(())
     }
 }
 
 impl Drop for GenerationCallbacksGuard {
     fn drop(&mut self) {
-        unsafe {
-            sd_set_generation_progress_callback(self.sd_ctx, None, null_mut());
-            sd_set_preview_callback(None, c"none".as_ptr(), 1, false, false, null_mut());
+        if self.registered {
+            unsafe {
+                sd_ctx_set_progress_callback(self.sd_ctx, None, null_mut(), null());
+            }
         }
     }
 }
@@ -3236,17 +3420,46 @@ unsafe fn generation_progress_from_raw(
     last_event: &mut Option<Instant>,
 ) -> Progress {
     let now = Instant::now();
-    let time = last_event
+    let delta = last_event
         .replace(now)
         .map_or(0.0, |prev| now.duration_since(prev).as_secs_f32());
+    let stage = unsafe { c_str_to_string(raw.stage) };
+    let stage_data = if raw.stage_data.is_null() {
+        None
+    } else {
+        match stage.as_str() {
+            "sampling" => {
+                let sampling = unsafe { &*raw.stage_data.cast::<sd_sampling_progress_t>() };
+                Some(ProgressStageData::Sampling(SamplingProgress {
+                    sample_pass: sampling.sample_pass,
+                    step_seconds: sampling.step_seconds,
+                    denoised: progress_frames(&sampling.denoised),
+                    noisy: progress_frames(&sampling.noisy),
+                }))
+            }
+            "loading" => {
+                let loading = unsafe { &*raw.stage_data.cast::<sd_loading_progress_t>() };
+                Some(ProgressStageData::Loading(LoadingProgress {
+                    bytes_processed: loading.bytes_processed,
+                    elapsed_seconds: loading.elapsed_seconds,
+                }))
+            }
+            _ => None,
+        }
+    };
+    let time = match &stage_data {
+        Some(ProgressStageData::Sampling(sampling)) => sampling.step_seconds,
+        Some(ProgressStageData::Loading(loading)) => loading.elapsed_seconds,
+        None => delta,
+    };
     Progress {
-        stage: unsafe { c_str_to_string(raw.stage) },
+        stage,
         detail: unsafe { c_str_to_string(raw.detail) },
         unit: unsafe { c_str_to_string(raw.unit) },
-        sample_pass: raw.sample_pass,
         completed: raw.completed,
         total: (raw.total > 0).then_some(raw.total),
         time,
+        stage_data,
     }
 }
 
@@ -3254,7 +3467,7 @@ fn gen_img_maybe_progress(
     config: &Config,
     model_config: &mut ModelConfig,
     sender: Option<Sender<Progress>>,
-    mut ext_sender: Option<Sender<ExtProgress>>,
+    ext_sender: Option<Sender<ExtProgress>>,
 ) -> Result<(), DiffusionError> {
     let files = output_files(config.output.as_deref(), config.batch_count);
 
@@ -3369,77 +3582,20 @@ fn gen_img_maybe_progress(
         opt.set_str("image_preprocess.rules", image_preprocess.as_c_str())?;
     }
 
-    if config.preview_mode != PreviewType::PREVIEW_NONE
-        && (ext_sender.is_some() || config.preview_output.is_some())
-    {
-        unsafe extern "C" fn save_preview_local(
-            _step: ::std::os::raw::c_int,
-            frame_count: ::std::os::raw::c_int,
-            frames: *const *const sd_tensor_t,
-            _is_noisy: bool,
-            data: *mut ::std::os::raw::c_void,
-        ) {
-            let _ = catch_unwind(|| unsafe {
-                let path = &*data.cast::<Option<PathBuf>>();
-                if let Some(path) = path
-                    && let Some(image) = preview_images(frames, frame_count).into_iter().next()
-                {
-                    let _ = image.save(path);
-                }
-            });
-        }
-
-        unsafe extern "C" fn send_preview_local(
-            _step: ::std::os::raw::c_int,
-            frame_count: ::std::os::raw::c_int,
-            frames: *const *const sd_tensor_t,
-            _is_noisy: bool,
-            data: *mut ::std::os::raw::c_void,
-        ) {
-            let _ = catch_unwind(|| unsafe {
-                let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
-                let Some(sender) = sender else {
-                    return;
-                };
-                let images = preview_images(frames, frame_count);
-                let _ = sender.send(ExtProgress::PreviewFrames(images));
-            });
-        }
-
-        let mode = cstring(preview_mode_wire_name(config.preview_mode));
-        let (callback, data): (
-            unsafe extern "C" fn(
-                ::std::os::raw::c_int,
-                ::std::os::raw::c_int,
-                *const *const sd_tensor_t,
-                bool,
-                *mut ::std::os::raw::c_void,
-            ),
-            *mut c_void,
-        ) = if ext_sender.is_some() {
-            (send_preview_local, &mut ext_sender as *mut _ as *mut c_void)
+    _guard.register_progress(ProgressRegistration {
+        sender: sender.as_ref(),
+        ext_sender: ext_sender.as_ref(),
+        preview_output: if ext_sender.is_some() {
+            None
         } else {
-            (
-                save_preview_local,
-                &config.preview_output as *const Option<PathBuf> as *mut c_void,
-            )
-        };
-        let status = unsafe {
-            sd_set_preview_callback(
-                Some(callback),
-                mode.as_ptr(),
-                config.preview_interval,
-                !config.preview_noisy,
-                config.preview_noisy,
-                data,
-            )
-        };
-        if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
-            return Err(status_error(status, "register preview callback"));
-        }
-    }
-
-    _guard.register_progress(sender.as_ref(), ext_sender.as_ref());
+            config.preview_output.as_deref()
+        },
+        preview_mode: config.preview_mode,
+        preview_interval: config.preview_interval,
+        preview_denoised: config.preview_denoised,
+        preview_noisy: config.preview_noisy,
+        console_progress: config.console_progress,
+    })?;
 
     let mut result_out = null_mut();
     let status = unsafe { sd_generate_image(sd_ctx, opt.raw(), &mut result_out) };
@@ -3491,7 +3647,7 @@ fn gen_video_maybe_progress(
     config: &VideoConfig,
     model_config: &mut ModelConfig,
     sender: Option<Sender<Progress>>,
-    mut ext_sender: Option<Sender<ExtProgress>>,
+    ext_sender: Option<Sender<ExtProgress>>,
 ) -> Result<(), DiffusionError> {
     let has_init_image = config.init_img.is_present();
     let has_end_image = config.end_img.is_present();
@@ -3646,41 +3802,16 @@ fn gen_video_maybe_progress(
         opt.set_str("image_preprocess.rules", config.image_preprocess.as_c_str())?;
     }
 
-    if config.preview_mode != PreviewType::PREVIEW_NONE && ext_sender.is_some() {
-        unsafe extern "C" fn send_preview_frames(
-            _step: ::std::os::raw::c_int,
-            frame_count: ::std::os::raw::c_int,
-            frames: *const *const sd_tensor_t,
-            _is_noisy: bool,
-            data: *mut ::std::os::raw::c_void,
-        ) {
-            let _ = catch_unwind(|| unsafe {
-                let sender = &*data.cast::<Option<Sender<ExtProgress>>>();
-                let Some(sender) = sender else {
-                    return;
-                };
-                let images = preview_images(frames, frame_count);
-                let _ = sender.send(ExtProgress::PreviewFrames(images));
-            });
-        }
-
-        let mode = cstring(preview_mode_wire_name(config.preview_mode));
-        let status = unsafe {
-            sd_set_preview_callback(
-                Some(send_preview_frames),
-                mode.as_ptr(),
-                config.preview_interval,
-                !config.preview_noisy,
-                config.preview_noisy,
-                &mut ext_sender as *mut _ as *mut c_void,
-            )
-        };
-        if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
-            return Err(status_error(status, "register preview callback"));
-        }
-    }
-
-    _guard.register_progress(sender.as_ref(), ext_sender.as_ref());
+    _guard.register_progress(ProgressRegistration {
+        sender: sender.as_ref(),
+        ext_sender: ext_sender.as_ref(),
+        preview_output: None,
+        preview_mode: config.preview_mode,
+        preview_interval: config.preview_interval,
+        preview_denoised: config.preview_denoised,
+        preview_noisy: config.preview_noisy,
+        console_progress: config.console_progress,
+    })?;
 
     let mut result_out = null_mut();
     let status = unsafe { sd_generate_video(sd_ctx, opt.raw(), &mut result_out) };
@@ -4172,7 +4303,8 @@ mod tests {
     }
 
     #[test]
-    fn test_generation_progress_from_raw_maps_fields_and_nulls() {
+    fn test_generation_progress_from_raw_maps_fields_and_stage_data() {
+        use std::ffi::c_void;
         use std::ptr::null;
 
         let mut last_event = None;
@@ -4180,36 +4312,146 @@ mod tests {
             stage: c"preparing".as_ptr(),
             detail: null(),
             unit: null(),
-            sample_pass: 0,
             completed: 0,
             total: 0,
+            stage_data: null(),
         };
         let first_event = unsafe { super::generation_progress_from_raw(&first, &mut last_event) };
         assert_eq!(first_event.stage, "preparing");
         assert_eq!(first_event.detail, "");
         assert_eq!(first_event.unit, "");
-        assert_eq!(first_event.sample_pass, 0);
+        assert_eq!(first_event.sample_pass(), None);
         assert_eq!(first_event.completed, 0);
         assert_eq!(first_event.total, None);
         assert_eq!(first_event.time, 0.0);
+        assert_eq!(first_event.stage_data, None);
         assert!(last_event.is_some());
 
-        let second = diffusion_rs_sys::sd_generation_progress_t {
+        let denoised_tensor =
+            Tensor::from_rgb(&ImageBuffer::from_pixel(2, 1, Rgb([255u8, 0, 0]))).unwrap();
+        let noisy_tensor =
+            Tensor::from_rgb(&ImageBuffer::from_pixel(2, 1, Rgb([0u8, 255, 0]))).unwrap();
+        let denoised_ptrs = [denoised_tensor.raw()];
+        let noisy_ptrs = [noisy_tensor.raw()];
+        let sampling_raw = diffusion_rs_sys::sd_sampling_progress_t {
+            sample_pass: 2,
+            step_seconds: 0.42,
+            denoised: diffusion_rs_sys::sd_progress_frames_t {
+                frame_count: denoised_ptrs.len() as i32,
+                frames: denoised_ptrs.as_ptr(),
+            },
+            noisy: diffusion_rs_sys::sd_progress_frames_t {
+                frame_count: noisy_ptrs.len() as i32,
+                frames: noisy_ptrs.as_ptr(),
+            },
+        };
+        let sampling_event = diffusion_rs_sys::sd_generation_progress_t {
             stage: c"sampling".as_ptr(),
             detail: c"high_noise".as_ptr(),
             unit: c"steps".as_ptr(),
-            sample_pass: 2,
             completed: 5,
             total: 20,
+            stage_data: (&sampling_raw as *const diffusion_rs_sys::sd_sampling_progress_t)
+                .cast::<c_void>(),
         };
-        let second_event = unsafe { super::generation_progress_from_raw(&second, &mut last_event) };
+        let second_event =
+            unsafe { super::generation_progress_from_raw(&sampling_event, &mut last_event) };
         assert_eq!(second_event.stage, "sampling");
         assert_eq!(second_event.detail, "high_noise");
         assert_eq!(second_event.unit, "steps");
-        assert_eq!(second_event.sample_pass, 2);
+        assert_eq!(second_event.sample_pass(), Some(2));
         assert_eq!(second_event.completed, 5);
         assert_eq!(second_event.total, Some(20));
-        assert!(second_event.time >= 0.0);
+        assert_eq!(second_event.time, 0.42);
+        let sampling = second_event.sampling().expect("expected sampling payload");
+        assert_eq!(sampling.sample_pass, 2);
+        assert_eq!(sampling.step_seconds, 0.42);
+        assert_eq!(sampling.denoised.len(), 1);
+        assert_eq!(sampling.denoised[0].get_pixel(0, 0).0, [255, 0, 0]);
+        assert_eq!(sampling.noisy.len(), 1);
+        assert_eq!(sampling.noisy[0].get_pixel(0, 0).0, [0, 255, 0]);
+
+        let loading_raw = diffusion_rs_sys::sd_loading_progress_t {
+            bytes_processed: 1024 * 1024,
+            elapsed_seconds: 1.25,
+        };
+        let loading_event = diffusion_rs_sys::sd_generation_progress_t {
+            stage: c"loading".as_ptr(),
+            detail: c"".as_ptr(),
+            unit: c"tensors".as_ptr(),
+            completed: 10,
+            total: 100,
+            stage_data: (&loading_raw as *const diffusion_rs_sys::sd_loading_progress_t)
+                .cast::<c_void>(),
+        };
+        let third_event =
+            unsafe { super::generation_progress_from_raw(&loading_event, &mut last_event) };
+        assert_eq!(third_event.stage, "loading");
+        assert_eq!(third_event.unit, "tensors");
+        assert_eq!(third_event.completed, 10);
+        assert_eq!(third_event.total, Some(100));
+        assert_eq!(third_event.time, 1.25);
+        assert_eq!(
+            third_event.loading(),
+            Some(&super::LoadingProgress {
+                bytes_processed: 1024 * 1024,
+                elapsed_seconds: 1.25,
+            })
+        );
+
+        let unknown_stage = diffusion_rs_sys::sd_generation_progress_t {
+            stage: c"custom_future_stage".as_ptr(),
+            detail: null(),
+            unit: c"items".as_ptr(),
+            completed: 1,
+            total: 3,
+            // Non-null opaque pointer must not be dereferenced for unrecognized stages.
+            stage_data: (&loading_raw as *const diffusion_rs_sys::sd_loading_progress_t)
+                .cast::<c_void>(),
+        };
+        let fourth_event =
+            unsafe { super::generation_progress_from_raw(&unknown_stage, &mut last_event) };
+        assert_eq!(fourth_event.stage, "custom_future_stage");
+        assert_eq!(fourth_event.stage_data, None);
+        assert!(fourth_event.time >= 0.0);
+    }
+
+    #[test]
+    fn test_progress_and_preview_options_round_trip() {
+        let config = ConfigBuilder::default()
+            .prompt("a cat")
+            .preview_mode(super::PreviewType::PREVIEW_PROJ)
+            .preview_denoised(true)
+            .preview_noisy(true)
+            .preview_interval(-3)
+            .console_progress(true)
+            .build()
+            .unwrap();
+        assert_eq!(config.preview_denoised, Some(true));
+        assert!(config.preview_noisy);
+        assert_eq!(config.preview_interval, -3);
+        assert_eq!(config.console_progress, Some(true));
+
+        let rebuilt = ConfigBuilder::from(&config).build().unwrap();
+        assert_eq!(rebuilt.preview_denoised, Some(true));
+        assert!(rebuilt.preview_noisy);
+        assert_eq!(rebuilt.preview_interval, -3);
+        assert_eq!(rebuilt.console_progress, Some(true));
+
+        let video_config = VideoConfigBuilder::default()
+            .prompt("a cat")
+            .preview_mode(super::PreviewType::PREVIEW_TAE)
+            .preview_denoised(true)
+            .preview_noisy(true)
+            .preview_interval(0)
+            .console_progress(false)
+            .build()
+            .unwrap();
+        let rebuilt_video = VideoConfigBuilder::from(video_config).build().unwrap();
+        assert_eq!(rebuilt_video.preview_denoised, Some(true));
+        assert!(rebuilt_video.preview_noisy);
+        assert_eq!(rebuilt_video.preview_interval, 0);
+        assert_eq!(rebuilt_video.console_progress, Some(false));
     }
 
     #[ignore]
