@@ -264,7 +264,6 @@ fn main() {
 
     add_link_search_path(&out.join("lib")).unwrap();
     add_link_search_path(&out.join("build")).unwrap();
-    add_link_search_path(&out).unwrap();
 
     println!("cargo:rustc-link-search=native={}", destination.display());
     println!("cargo:rustc-link-lib=static=stable-diffusion");
@@ -292,13 +291,37 @@ fn main() {
 }
 
 fn add_link_search_path(dir: &Path) -> std::io::Result<()> {
-    if dir.is_dir() {
-        println!("cargo:rustc-link-search={}", dir.display());
-        for entry in read_dir(dir)? {
-            add_link_search_path(&entry?.path())?;
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    if dir.file_name().is_some_and(|name| name == "CMakeFiles") {
+        return Ok(());
+    }
+
+    let mut has_lib = false;
+    let mut subdirs = Vec::new();
+    for entry in read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if !has_lib && is_library_file(&path) {
+            has_lib = true;
         }
     }
+
+    if has_lib {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    for subdir in subdirs {
+        add_link_search_path(&subdir)?;
+    }
     Ok(())
+}
+
+fn is_library_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext, "lib" | "a" | "so" | "dylib" | "dll"))
 }
 
 /// Mirror `src` into `dst` preserving mtimes of unchanged files.
