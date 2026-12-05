@@ -78,7 +78,7 @@ impl TryFrom<SampleParamsJson> for SampleParams {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelParams {
     pub model: Option<PathBuf>,
@@ -133,14 +133,15 @@ pub struct ModelParams {
     pub circular_y: Option<bool>,
 }
 
-impl TryFrom<ModelParams> for ModelConfig {
-    type Error = ConfigBuilderError;
-
-    fn try_from(p: ModelParams) -> Result<Self, Self::Error> {
-        let mut b = ModelConfigBuilder::default();
+impl ModelParams {
+    /// Apply every populated field onto an existing [`ModelConfigBuilder`].
+    ///
+    /// Absent (`None`) fields leave the builder unchanged, allowing callers to
+    /// layer machine-level defaults under profile or request overrides.
+    pub fn apply_to(&self, b: &mut ModelConfigBuilder) {
         macro_rules! set {
             ($field:ident) => {
-                if let Some(v) = p.$field {
+                if let Some(v) = self.$field.clone() {
                     b.$field(v);
                 }
             };
@@ -185,6 +186,15 @@ impl TryFrom<ModelParams> for ModelConfig {
         set!(circular);
         set!(circular_x);
         set!(circular_y);
+    }
+}
+
+impl TryFrom<ModelParams> for ModelConfig {
+    type Error = ConfigBuilderError;
+
+    fn try_from(p: ModelParams) -> Result<Self, Self::Error> {
+        let mut b = ModelConfigBuilder::default();
+        p.apply_to(&mut b);
         b.build()
     }
 }
@@ -333,5 +343,15 @@ mod tests {
         assert!(ModelConfig::try_from(model).is_ok());
 
         assert!(serde_json::from_str::<VideoParams>(r#"{"prompt":"x","unknown":1}"#).is_err());
+    }
+
+    #[test]
+    fn model_params_apply_to_layers_onto_builder() {
+        let defaults: ModelParams =
+            serde_json::from_str(r#"{"max_vram":-1.5,"enable_mmap":true}"#).unwrap();
+        let mut builder = ModelConfigBuilder::default();
+        defaults.apply_to(&mut builder);
+        builder.model("model.gguf").enable_mmap(false);
+        assert!(builder.build().is_ok());
     }
 }
