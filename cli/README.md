@@ -41,6 +41,8 @@ Options:
           Enable optimization to use less VRAM: clip_on_cpu, vae tiling, flash_attention, offload_params_to_cpu
       --max-vram <MAX_VRAM>
           Maximum VRAM budget in GiB for graph-cut segmented execution. 0 disables graph splitting; -1 auto-detects free VRAM minus 1 GiB [default: -1]
+      --tokenizer <TOKENIZER>
+          Path to a Hugging Face tokenizer.json, or main=FILE,clip-l=FILE,clip-g=FILE slot assignments. Required for PiD and Lens; other models keep their embedded tokenizer when omitted
   -s, --seed <SEED>
           RNG seed (-1 --> random) [default: -1]
   -h, --help
