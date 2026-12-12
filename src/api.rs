@@ -594,7 +594,7 @@ where
     }
 
     unsafe {
-        sd_set_log_callback(Some(sd_log_callback), null_mut());
+        sd_set_log_callback(Some(sd_log_callback), null_mut(), false);
     }
 }
 
@@ -606,7 +606,7 @@ pub fn clear_sd_logger() {
     }
 
     unsafe {
-        sd_set_log_callback(None, null_mut());
+        sd_set_log_callback(None, null_mut(), false);
     }
 }
 
@@ -1439,7 +1439,7 @@ pub struct ModelConfig {
     #[builder(default = "false")]
     taesd_preview_only: bool,
 
-    /// In auto mode, if the model weights contain any quantized parameters, the at_runtime mode will be used; otherwise, immediately will be used.The immediate mode may have precision and compatibility issues with quantized parameters, but it usually offers faster inference speed and, in some cases, lower memory usage. The at_runtime mode, on the other hand, is exactly the opposite
+    /// In auto mode, if the model weights contain any quantized parameters, the forward mode will be used; otherwise, merge will be used. Merge mode may have precision and compatibility issues with quantized parameters, but it usually offers faster inference speed and, in some cases, lower memory usage. Forward mode, on the other hand, is the opposite.
     #[builder(default = "LoraModeType::LORA_APPLY_AUTO")]
     lora_apply_mode: LoraModeType,
 
