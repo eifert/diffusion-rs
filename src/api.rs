@@ -21,9 +21,11 @@ use diffusion_rs_sys::sd_cancel_generation;
 use diffusion_rs_sys::sd_cancel_mode_t;
 use diffusion_rs_sys::sd_ctx_create;
 use diffusion_rs_sys::sd_ctx_free;
+use diffusion_rs_sys::sd_ctx_get_dgl_ctx;
 use diffusion_rs_sys::sd_ctx_set_progress_callback;
 use diffusion_rs_sys::sd_ctx_supports_image_generation;
 use diffusion_rs_sys::sd_ctx_supports_video_generation;
+use diffusion_rs_sys::sd_dgl_ctx_unload_models;
 use diffusion_rs_sys::sd_embedding_t;
 use diffusion_rs_sys::sd_generate_image;
 use diffusion_rs_sys::sd_generate_video;
@@ -1656,6 +1658,25 @@ impl ModelConfig {
                 .map(|ctx| sd_ctx_supports_video_generation(ctx))
                 .unwrap_or(false)
         }
+    }
+
+    /// Unloads cached model components and clears idle backend buffer caches.
+    ///
+    /// The context keeps its settings and callbacks, and reloads components on subsequent
+    /// generation calls. No-op if the diffusion context has not been initialized yet.
+    pub fn unload_models(&mut self) -> Result<(), DiffusionError> {
+        let Some(ctx) = self.diffusion_ctx.filter(|ctx| !ctx.is_null()) else {
+            return Ok(());
+        };
+        let dgl_ctx = unsafe { sd_ctx_get_dgl_ctx(ctx) };
+        if dgl_ctx.is_null() {
+            return Ok(());
+        }
+        let status = unsafe { sd_dgl_ctx_unload_models(dgl_ctx) };
+        if status != diffusion_rs_sys::sd_status_t::SD_STATUS_OK {
+            return Err(status_error(status, "unload models"));
+        }
+        Ok(())
     }
 
     unsafe fn upscaler_ctx(
