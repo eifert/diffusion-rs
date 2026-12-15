@@ -981,58 +981,58 @@ pub enum ScmPolicy {
     build_fn(error = "ConfigBuilderError", validate = "Self::validate")
 )]
 pub struct SampleParams {
-    /// Sampling method (default: [SampleMethod::SAMPLE_METHOD_COUNT], auto-detect from model)
-    #[builder(default = "SampleMethod::SAMPLE_METHOD_COUNT")]
-    sampling_method: SampleMethod,
+    /// Sampling method (`None` defers to `stable-diffusion.cpp`'s model default)
+    #[builder(default)]
+    sampling_method: Option<SampleMethod>,
 
-    /// Number of sample steps (default: 20)
-    #[builder(default = "20")]
-    steps: i32,
+    /// Number of sample steps (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    steps: Option<i32>,
 
-    /// eta in DDIM, only for DDIM/TCD/res_multistep/res_2s (default: 0)
-    #[builder(default = "0.")]
-    eta: f32,
+    /// eta in DDIM, only for DDIM/TCD/res_multistep/res_2s (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    eta: Option<f32>,
 
-    /// Denoiser sigma schedule (default: [Scheduler::SCHEDULER_COUNT], auto-detect from model)
-    #[builder(default = "Scheduler::SCHEDULER_COUNT")]
-    scheduler: Scheduler,
+    /// Denoiser sigma schedule (`None` defers to `stable-diffusion.cpp`'s model/sampler default)
+    #[builder(default)]
+    scheduler: Option<Scheduler>,
 
     /// Custom sigma values for the sampler (overrides the scheduler schedule)
-    #[builder(default = "Default::default()")]
-    sigmas: Vec<f32>,
+    #[builder(default)]
+    sigmas: Option<Vec<f32>>,
 
-    /// Unconditional guidance scale (default: 7.0)
-    #[builder(default = "7.0")]
-    cfg_scale: f32,
+    /// Unconditional guidance scale (`None` defers to `stable-diffusion.cpp`'s model default)
+    #[builder(default)]
+    cfg_scale: Option<f32>,
 
-    /// Image conditioning guidance scale. Non-finite values inherit cfg_scale.
-    #[builder(default = "f32::INFINITY")]
-    img_cfg_scale: f32,
+    /// Image conditioning guidance scale (`None` or non-finite defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    img_cfg_scale: Option<f32>,
 
-    /// Distilled guidance scale for models with guidance input (default: 3.5)
-    #[builder(default = "3.5")]
-    guidance: f32,
+    /// Distilled guidance scale for models with guidance input (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    guidance: Option<f32>,
 
-    /// skip layer guidance (SLG) scale, only for DiT models: (default: 0)
-    #[builder(default = "0.")]
-    slg_scale: f32,
+    /// skip layer guidance (SLG) scale, only for DiT models (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    slg_scale: Option<f32>,
 
-    /// Layers to skip for SLG steps: (default: [7,8,9])
-    #[builder(default = "vec![7, 8, 9]")]
-    skip_layer: Vec<i32>,
+    /// Layers to skip for SLG steps (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    skip_layer: Option<Vec<i32>>,
 
-    /// SLG enabling point: (default: 0.01)
-    #[builder(default = "0.01")]
-    skip_layer_start: f32,
+    /// SLG enabling point (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    skip_layer_start: Option<f32>,
 
-    /// SLG disabling point: (default: 0.2)
-    #[builder(default = "0.2")]
-    skip_layer_end: f32,
+    /// SLG disabling point (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    skip_layer_end: Option<f32>,
 }
 
 impl SampleParamsBuilder {
     fn validate(&self) -> Result<(), ConfigBuilderError> {
-        if let Some(steps) = self.steps
+        if let Some(Some(steps)) = self.steps
             && steps <= 0
         {
             return Err(ConfigBuilderError::ValidationError(
@@ -1107,7 +1107,7 @@ impl Default for CacheParams {
     fn default() -> Self {
         Self {
             mode: sd_cache_mode_t::SD_CACHE_DISABLED,
-            reuse_threshold: 1.0,
+            reuse_threshold: f32::INFINITY,
             start_percent: 0.15,
             end_percent: 0.95,
             error_decay_rate: 1.0,
@@ -1138,13 +1138,18 @@ fn apply_cache_params(
     cache: &CacheParams,
     scm_mask: Option<&CLibString>,
 ) -> Result<(), DiffusionError> {
+    if cache.mode == sd_cache_mode_t::SD_CACHE_DISABLED {
+        return Ok(());
+    }
     if let Some(mode) = cache_mode_wire_name(cache.mode) {
         opt.set_str("cache.mode", &cstring(mode))?;
     }
     if let Some(scm_mask) = scm_mask {
         opt.set_str("cache.scm_mask", scm_mask.as_c_str())?;
     }
-    opt.set_float("cache.reuse_threshold", cache.reuse_threshold as f64)?;
+    if cache.reuse_threshold.is_finite() {
+        opt.set_float("cache.reuse_threshold", cache.reuse_threshold as f64)?;
+    }
     opt.set_float("cache.start_percent", cache.start_percent as f64)?;
     opt.set_float("cache.end_percent", cache.end_percent as f64)?;
     opt.set_float("cache.error_decay_rate", cache.error_decay_rate as f64)?;
@@ -1200,10 +1205,10 @@ fn apply_cache_params(
     build_fn(error = "ConfigBuilderError", validate = "Self::validate")
 )]
 pub struct ModelConfig {
-    /// Number of threads to use during computation (default: 0).
-    /// If n_ threads <= 0, then threads will be set to the number of CPU physical cores.
-    #[builder(default = "num_cpus::get_physical() as i32", setter(custom))]
-    n_threads: i32,
+    /// Number of threads to use during computation (`None` defers to `stable-diffusion.cpp`'s physical core count).
+    /// Values `<= 0` reset to `None`.
+    #[builder(default, setter(custom))]
+    n_threads: Option<i32>,
 
     /// Whether to memory-map model (default: false)
     #[builder(default = "false")]
@@ -1597,11 +1602,7 @@ impl ModelConfigBuilder {
     }
 
     pub fn n_threads(&mut self, value: i32) -> &mut Self {
-        self.n_threads = if value > 0 {
-            Some(value)
-        } else {
-            Some(num_cpus::get_physical() as i32)
-        };
+        self.n_threads = Some(if value > 0 { Some(value) } else { None });
         self
     }
 
@@ -1691,7 +1692,9 @@ impl ModelConfig {
             opt.set_str("model_path", model.as_c_str())?;
             opt.set_int("tile_size", self.upscale_tile_size as i64)?;
             opt.set_bool("conv_direct", self.diffusion_conv_direct)?;
-            opt.set_int("n_threads", self.n_threads as i64)?;
+            if let Some(n_threads) = self.n_threads {
+                opt.set_int("n_threads", n_threads as i64)?;
+            }
             set_optional_string(&opt, "backend", &self.backend)?;
             set_optional_string(&opt, "params_backend", &self.params_backend)?;
 
@@ -1773,7 +1776,9 @@ impl ModelConfig {
         set_optional_path(&opt, "photo_maker_path", &self.photo_maker)?;
         set_optional_path(&opt, "pulid_weights_path", &self.pulid_weights)?;
         set_optional_string(&opt, "tensor_type_rules", &self.tensor_type_rules)?;
-        opt.set_int("n_threads", self.n_threads as i64)?;
+        if let Some(n_threads) = self.n_threads {
+            opt.set_int("n_threads", n_threads as i64)?;
+        }
         if self.weight_type != WeightType::SD_TYPE_COUNT {
             let name = weight_type_name(self.weight_type).ok_or(DiffusionError::Forward)?;
             opt.set_str("wtype", &cstring(name))?;
@@ -1884,7 +1889,6 @@ impl From<&ModelConfig> for ModelConfigBuilder {
             .clone()
             .map(|f| PathBuf::from_str(&f.0.into_string().unwrap()).unwrap());
         builder
-            .n_threads(value.n_threads)
             .max_vram(value.max_vram)
             .max_vram_spec(value.max_vram_spec.clone())
             .stream_layers(value.stream_layers)
@@ -1954,6 +1958,9 @@ impl From<&ModelConfig> for ModelConfigBuilder {
             .rpc_servers(value.rpc_servers.clone())
             .model_args(value.model_args.clone())
             .tokenizer(value.tokenizer.clone());
+        if let Some(n_threads) = value.n_threads {
+            builder.n_threads(n_threads);
+        }
 
         builder.lora_models_internal(value.lora_models.clone());
 
@@ -2039,9 +2046,9 @@ pub struct Config {
     #[builder(default = "SampleParams::default()", setter(custom))]
     sample_params: SampleParams,
 
-    /// Strength for noising/unnoising (default: 0.75)
-    #[builder(default = "0.75")]
-    strength: f32,
+    /// Strength for noising/unnoising (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    strength: Option<f32>,
 
     /// Strength for keeping input identity (default: 20%)
     #[builder(default = "DEFAULT_PM_STYLE_STRENGTH")]
@@ -2055,26 +2062,26 @@ pub struct Config {
     #[builder(default = "DEFAULT_PULID_ID_WEIGHT")]
     pulid_id_weight: f32,
 
-    /// Strength to apply Control Net (default: 0.9)
+    /// Strength to apply Control Net (`None` defers to `stable-diffusion.cpp`'s default)
     /// 1.0 corresponds to full destruction of information in init
-    #[builder(default = "0.9")]
-    control_strength: f32,
+    #[builder(default)]
+    control_strength: Option<f32>,
 
-    /// Image height, in pixel space (default: 512)
-    #[builder(default = "512")]
-    height: i32,
+    /// Image height, in pixel space (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    height: Option<i32>,
 
-    /// Image width, in pixel space (default: 512)
-    #[builder(default = "512")]
-    width: i32,
+    /// Image width, in pixel space (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    width: Option<i32>,
 
-    /// RNG seed (default: -1, use random seed for < 0)
-    #[builder(default = "-1")]
-    seed: i64,
+    /// RNG seed (`None` or `< 0` uses a random seed)
+    #[builder(default)]
+    seed: Option<i64>,
 
-    /// Number of images to generate (default: 1)
-    #[builder(default = "1")]
-    batch_count: i32,
+    /// Number of images to generate (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    batch_count: Option<i32>,
 
     /// Number of editable layers emitted by Qwen Image Layered models.
     #[builder(default = "DEFAULT_QWEN_IMAGE_LAYERS")]
@@ -2172,25 +2179,25 @@ pub struct VideoConfig {
     #[builder(default = "SampleParams::default()", setter(custom))]
     high_noise_sample_params: SampleParams,
 
-    /// Strength for noising/unnoising (default: 0.75)
-    #[builder(default = "0.75")]
-    strength: f32,
+    /// Strength for noising/unnoising (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    strength: Option<f32>,
 
-    /// Image height, in pixel space (default: 512)
-    #[builder(default = "512")]
-    height: i32,
+    /// Image height, in pixel space (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    height: Option<i32>,
 
-    /// Image width, in pixel space (default: 512)
-    #[builder(default = "512")]
-    width: i32,
+    /// Image width, in pixel space (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    width: Option<i32>,
 
-    /// RNG seed (default: -1, use random seed)
-    #[builder(default = "-1")]
-    seed: i64,
+    /// RNG seed (`None` or `< 0` uses a random seed)
+    #[builder(default)]
+    seed: Option<i64>,
 
-    /// Number of frames requested from the backend (default: 6)
-    #[builder(default = "6")]
-    video_frames: i32,
+    /// Number of frames requested from the backend (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    video_frames: Option<i32>,
 
     /// Output frames per second metadata/conditioning for video generation (default: 0)
     #[builder(default = "0")]
@@ -2200,13 +2207,13 @@ pub struct VideoConfig {
     #[builder(default = "ClipSkip::Unspecified")]
     clip_skip: ClipSkip,
 
-    /// timestep boundary for Wan2.2 MoE model. (default: 0.875)
-    #[builder(default = "0.875")]
-    moe_boundary: f32,
+    /// timestep boundary for Wan2.2 MoE model (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    moe_boundary: Option<f32>,
 
-    /// Wan VACE strength (default: 1.0)
-    #[builder(default = "1.0")]
-    vace_strength: f32,
+    /// Wan VACE strength (`None` defers to `stable-diffusion.cpp`'s default)
+    #[builder(default)]
+    vace_strength: Option<f32>,
 
     /// Video-specific hires fix parameters and upscaler model.
     #[builder(default = "ModelConfigBuilder::hires_init()", setter(custom))]
@@ -2234,7 +2241,7 @@ impl ConfigBuilder {
             return Ok(());
         };
         let is_dir = output.is_dir();
-        let multiple_items = self.batch_count.as_ref().is_some_and(|val| *val > 1);
+        let multiple_items = self.batch_count.flatten().is_some_and(|val| val > 1);
         if is_dir == multiple_items {
             Ok(())
         } else {
@@ -2358,73 +2365,73 @@ impl ConfigBuilder {
 
     /// Convenience setter: number of sample steps.
     pub fn steps(&mut self, steps: i32) -> &mut Self {
-        self.sample_params_mut().steps = steps;
+        self.sample_params_mut().steps = Some(steps);
         self
     }
 
     /// Convenience setter: unconditional guidance scale.
     pub fn cfg_scale(&mut self, cfg_scale: f32) -> &mut Self {
-        self.sample_params_mut().cfg_scale = cfg_scale;
+        self.sample_params_mut().cfg_scale = Some(cfg_scale);
         self
     }
 
     /// Convenience setter: image conditioning guidance scale.
     pub fn img_cfg_scale(&mut self, img_cfg_scale: f32) -> &mut Self {
-        self.sample_params_mut().img_cfg_scale = img_cfg_scale;
+        self.sample_params_mut().img_cfg_scale = Some(img_cfg_scale);
         self
     }
 
     /// Convenience setter: distilled guidance scale.
     pub fn guidance(&mut self, guidance: f32) -> &mut Self {
-        self.sample_params_mut().guidance = guidance;
+        self.sample_params_mut().guidance = Some(guidance);
         self
     }
 
     /// Convenience setter: sampling method.
     pub fn sampling_method(&mut self, sampling_method: SampleMethod) -> &mut Self {
-        self.sample_params_mut().sampling_method = sampling_method;
+        self.sample_params_mut().sampling_method = Some(sampling_method);
         self
     }
 
     /// Convenience setter: eta in DDIM-like samplers.
     pub fn eta(&mut self, eta: f32) -> &mut Self {
-        self.sample_params_mut().eta = eta;
+        self.sample_params_mut().eta = Some(eta);
         self
     }
 
     /// Convenience setter: denoiser sigma schedule.
     pub fn scheduler(&mut self, scheduler: Scheduler) -> &mut Self {
-        self.sample_params_mut().scheduler = scheduler;
+        self.sample_params_mut().scheduler = Some(scheduler);
         self
     }
 
     /// Convenience setter: custom sigma values for the sampler.
     pub fn sigmas(&mut self, sigmas: Vec<f32>) -> &mut Self {
-        self.sample_params_mut().sigmas = sigmas;
+        self.sample_params_mut().sigmas = Some(sigmas);
         self
     }
 
     /// Convenience setter: skip layer guidance (SLG) scale.
     pub fn slg_scale(&mut self, slg_scale: f32) -> &mut Self {
-        self.sample_params_mut().slg_scale = slg_scale;
+        self.sample_params_mut().slg_scale = Some(slg_scale);
         self
     }
 
     /// Convenience setter: layers to skip for SLG steps.
     pub fn skip_layer(&mut self, skip_layer: Vec<i32>) -> &mut Self {
-        self.sample_params_mut().skip_layer = skip_layer;
+        self.sample_params_mut().skip_layer = Some(skip_layer);
         self
     }
 
     /// Convenience setter: SLG enabling point.
     pub fn skip_layer_start(&mut self, skip_layer_start: f32) -> &mut Self {
-        self.sample_params_mut().skip_layer_start = skip_layer_start;
+        self.sample_params_mut().skip_layer_start = Some(skip_layer_start);
         self
     }
 
     /// Convenience setter: SLG disabling point.
     pub fn skip_layer_end(&mut self, skip_layer_end: f32) -> &mut Self {
-        self.sample_params_mut().skip_layer_end = skip_layer_end;
+        self.sample_params_mut().skip_layer_end = Some(skip_layer_end);
         self
     }
 }
@@ -2436,7 +2443,7 @@ impl VideoConfigBuilder {
     }
 
     fn validate_video_frames(&self) -> Result<(), ConfigBuilderError> {
-        if self.video_frames.as_ref().is_none_or(|frames| *frames > 0) {
+        if self.video_frames.flatten().is_none_or(|frames| frames > 0) {
             Ok(())
         } else {
             Err(ConfigBuilderError::ValidationError(
@@ -2521,145 +2528,145 @@ impl VideoConfigBuilder {
 
     /// Convenience setter: number of sample steps for the main phase.
     pub fn steps(&mut self, steps: i32) -> &mut Self {
-        self.sample_params_mut().steps = steps;
+        self.sample_params_mut().steps = Some(steps);
         self
     }
 
     /// Convenience setter: number of sample steps for the high-noise phase.
     pub fn high_noise_steps(&mut self, steps: i32) -> &mut Self {
-        self.high_noise_sample_params_mut().steps = steps;
+        self.high_noise_sample_params_mut().steps = Some(steps);
         self
     }
 
     /// Convenience setter: unconditional guidance scale for the main phase.
     pub fn cfg_scale(&mut self, cfg_scale: f32) -> &mut Self {
-        self.sample_params_mut().cfg_scale = cfg_scale;
+        self.sample_params_mut().cfg_scale = Some(cfg_scale);
         self
     }
 
     /// Convenience setter: unconditional guidance scale for the high-noise phase.
     pub fn high_noise_cfg_scale(&mut self, cfg_scale: f32) -> &mut Self {
-        self.high_noise_sample_params_mut().cfg_scale = cfg_scale;
+        self.high_noise_sample_params_mut().cfg_scale = Some(cfg_scale);
         self
     }
 
     /// Convenience setter: image conditioning guidance scale for the main phase.
     pub fn img_cfg_scale(&mut self, img_cfg_scale: f32) -> &mut Self {
-        self.sample_params_mut().img_cfg_scale = img_cfg_scale;
+        self.sample_params_mut().img_cfg_scale = Some(img_cfg_scale);
         self
     }
 
     /// Convenience setter: image conditioning guidance scale for the high-noise phase.
     pub fn high_noise_img_cfg_scale(&mut self, img_cfg_scale: f32) -> &mut Self {
-        self.high_noise_sample_params_mut().img_cfg_scale = img_cfg_scale;
+        self.high_noise_sample_params_mut().img_cfg_scale = Some(img_cfg_scale);
         self
     }
 
     /// Convenience setter: distilled guidance scale for the main phase.
     pub fn guidance(&mut self, guidance: f32) -> &mut Self {
-        self.sample_params_mut().guidance = guidance;
+        self.sample_params_mut().guidance = Some(guidance);
         self
     }
 
     /// Convenience setter: distilled guidance scale for the high-noise phase.
     pub fn high_noise_guidance(&mut self, guidance: f32) -> &mut Self {
-        self.high_noise_sample_params_mut().guidance = guidance;
+        self.high_noise_sample_params_mut().guidance = Some(guidance);
         self
     }
 
     /// Convenience setter: sampling method for the main phase.
     pub fn sampling_method(&mut self, sampling_method: SampleMethod) -> &mut Self {
-        self.sample_params_mut().sampling_method = sampling_method;
+        self.sample_params_mut().sampling_method = Some(sampling_method);
         self
     }
 
     /// Convenience setter: sampling method for the high-noise phase.
     pub fn high_noise_sampling_method(&mut self, sampling_method: SampleMethod) -> &mut Self {
-        self.high_noise_sample_params_mut().sampling_method = sampling_method;
+        self.high_noise_sample_params_mut().sampling_method = Some(sampling_method);
         self
     }
 
     /// Convenience setter: eta for the main phase.
     pub fn eta(&mut self, eta: f32) -> &mut Self {
-        self.sample_params_mut().eta = eta;
+        self.sample_params_mut().eta = Some(eta);
         self
     }
 
     /// Convenience setter: eta for the high-noise phase.
     pub fn high_noise_eta(&mut self, eta: f32) -> &mut Self {
-        self.high_noise_sample_params_mut().eta = eta;
+        self.high_noise_sample_params_mut().eta = Some(eta);
         self
     }
 
     /// Convenience setter: denoiser sigma schedule for the main phase.
     pub fn scheduler(&mut self, scheduler: Scheduler) -> &mut Self {
-        self.sample_params_mut().scheduler = scheduler;
+        self.sample_params_mut().scheduler = Some(scheduler);
         self
     }
 
     /// Convenience setter: denoiser sigma schedule for the high-noise phase.
     pub fn high_noise_scheduler(&mut self, scheduler: Scheduler) -> &mut Self {
-        self.high_noise_sample_params_mut().scheduler = scheduler;
+        self.high_noise_sample_params_mut().scheduler = Some(scheduler);
         self
     }
 
     /// Convenience setter: custom sigma values for the main phase.
     pub fn sigmas(&mut self, sigmas: Vec<f32>) -> &mut Self {
-        self.sample_params_mut().sigmas = sigmas;
+        self.sample_params_mut().sigmas = Some(sigmas);
         self
     }
 
     /// Convenience setter: custom sigma values for the high-noise phase.
     pub fn high_noise_sigmas(&mut self, sigmas: Vec<f32>) -> &mut Self {
-        self.high_noise_sample_params_mut().sigmas = sigmas;
+        self.high_noise_sample_params_mut().sigmas = Some(sigmas);
         self
     }
 
     /// Convenience setter: SLG scale for the main phase.
     pub fn slg_scale(&mut self, slg_scale: f32) -> &mut Self {
-        self.sample_params_mut().slg_scale = slg_scale;
+        self.sample_params_mut().slg_scale = Some(slg_scale);
         self
     }
 
     /// Convenience setter: SLG scale for the high-noise phase.
     pub fn high_noise_slg_scale(&mut self, slg_scale: f32) -> &mut Self {
-        self.high_noise_sample_params_mut().slg_scale = slg_scale;
+        self.high_noise_sample_params_mut().slg_scale = Some(slg_scale);
         self
     }
 
     /// Convenience setter: layers to skip for SLG steps in the main phase.
     pub fn skip_layer(&mut self, skip_layer: Vec<i32>) -> &mut Self {
-        self.sample_params_mut().skip_layer = skip_layer;
+        self.sample_params_mut().skip_layer = Some(skip_layer);
         self
     }
 
     /// Convenience setter: layers to skip for SLG steps in the high-noise phase.
     pub fn high_noise_skip_layer(&mut self, skip_layer: Vec<i32>) -> &mut Self {
-        self.high_noise_sample_params_mut().skip_layer = skip_layer;
+        self.high_noise_sample_params_mut().skip_layer = Some(skip_layer);
         self
     }
 
     /// Convenience setter: SLG enabling point for the main phase.
     pub fn skip_layer_start(&mut self, skip_layer_start: f32) -> &mut Self {
-        self.sample_params_mut().skip_layer_start = skip_layer_start;
+        self.sample_params_mut().skip_layer_start = Some(skip_layer_start);
         self
     }
 
     /// Convenience setter: SLG enabling point for the high-noise phase.
     pub fn high_noise_skip_layer_start(&mut self, skip_layer_start: f32) -> &mut Self {
-        self.high_noise_sample_params_mut().skip_layer_start = skip_layer_start;
+        self.high_noise_sample_params_mut().skip_layer_start = Some(skip_layer_start);
         self
     }
 
     /// Convenience setter: SLG disabling point for the main phase.
     pub fn skip_layer_end(&mut self, skip_layer_end: f32) -> &mut Self {
-        self.sample_params_mut().skip_layer_end = skip_layer_end;
+        self.sample_params_mut().skip_layer_end = Some(skip_layer_end);
         self
     }
 
     /// Convenience setter: SLG disabling point for the high-noise phase.
     pub fn high_noise_skip_layer_end(&mut self, skip_layer_end: f32) -> &mut Self {
-        self.high_noise_sample_params_mut().skip_layer_end = skip_layer_end;
+        self.high_noise_sample_params_mut().skip_layer_end = Some(skip_layer_end);
         self
     }
 
@@ -2766,15 +2773,9 @@ impl From<&Config> for ConfigBuilder {
             .prompt(value.prompt.clone())
             .negative_prompt(value.negative_prompt.clone())
             .sample_params(value.sample_params.clone())
-            .strength(value.strength)
             .pm_style_strength(value.pm_style_strength)
             .pulid_id_embedding(value.pulid_id_embedding.clone())
             .pulid_id_weight(value.pulid_id_weight)
-            .control_strength(value.control_strength)
-            .height(value.height)
-            .width(value.width)
-            .seed(value.seed)
-            .batch_count(value.batch_count)
             .qwen_image_layers(value.qwen_image_layers)
             .clip_skip(value.clip_skip)
             .canny(value.canny)
@@ -2783,6 +2784,24 @@ impl From<&Config> for ConfigBuilder {
             .preview_noisy(value.preview_noisy)
             .preview_interval(value.preview_interval)
             .cache(value.cache.clone());
+        if let Some(strength) = value.strength {
+            builder.strength(strength);
+        }
+        if let Some(control_strength) = value.control_strength {
+            builder.control_strength(control_strength);
+        }
+        if let Some(height) = value.height {
+            builder.height(height);
+        }
+        if let Some(width) = value.width {
+            builder.width(width);
+        }
+        if let Some(seed) = value.seed {
+            builder.seed(seed);
+        }
+        if let Some(batch_count) = value.batch_count {
+            builder.batch_count(batch_count);
+        }
         if let Some(output) = &value.output {
             builder.output(output.clone());
         }
@@ -2811,15 +2830,8 @@ impl From<VideoConfig> for VideoConfigBuilder {
             .negative_prompt(value.negative_prompt)
             .sample_params(value.sample_params.clone())
             .high_noise_sample_params(value.high_noise_sample_params.clone())
-            .strength(value.strength)
-            .height(value.height)
-            .width(value.width)
-            .seed(value.seed)
-            .video_frames(value.video_frames)
             .fps(value.fps)
             .clip_skip(value.clip_skip)
-            .moe_boundary(value.moe_boundary)
-            .vace_strength(value.vace_strength)
             .image_preprocess(value.image_preprocess.clone())
             .preview_mode(value.preview_mode)
             .preview_noisy(value.preview_noisy)
@@ -2830,6 +2842,27 @@ impl From<VideoConfig> for VideoConfigBuilder {
                 hires_path.as_deref(),
             )
             .cache(value.cache.clone());
+        if let Some(strength) = value.strength {
+            builder.strength(strength);
+        }
+        if let Some(height) = value.height {
+            builder.height(height);
+        }
+        if let Some(width) = value.width {
+            builder.width(width);
+        }
+        if let Some(seed) = value.seed {
+            builder.seed(seed);
+        }
+        if let Some(video_frames) = value.video_frames {
+            builder.video_frames(video_frames);
+        }
+        if let Some(moe_boundary) = value.moe_boundary {
+            builder.moe_boundary(moe_boundary);
+        }
+        if let Some(vace_strength) = value.vace_strength {
+            builder.vace_strength(vace_strength);
+        }
         if let Some(preview_denoised) = value.preview_denoised {
             builder.preview_denoised(preview_denoised);
         }
@@ -3005,68 +3038,89 @@ fn apply_sample_params(
     if high_noise {
         // stable-diffusion.cpp's options C API rejects every `high_noise_sample.*`
         // key except `high_noise_sample.steps` as requiring an explicit DGL workflow.
-        opt.set_int(&key_with_prefix(prefix, "steps"), params.steps as i64)?;
+        if let Some(steps) = params.steps {
+            opt.set_int(&key_with_prefix(prefix, "steps"), steps as i64)?;
+        }
         return Ok(());
     }
 
-    if params.sampling_method != SampleMethod::SAMPLE_METHOD_COUNT {
-        let name = sampler_name(params.sampling_method).ok_or(DiffusionError::Forward)?;
+    if let Some(method) = params.sampling_method
+        && method != SampleMethod::SAMPLE_METHOD_COUNT
+    {
+        let name = sampler_name(method).ok_or(DiffusionError::Forward)?;
         opt.set_str(&key_with_prefix(prefix, "method"), &cstring(name))?;
     }
-    opt.set_int(&key_with_prefix(prefix, "steps"), params.steps as i64)?;
-    opt.set_float(&key_with_prefix(prefix, "eta"), params.eta as f64)?;
-    let scheduler = if params.scheduler != Scheduler::SCHEDULER_COUNT {
-        Some(params.scheduler)
-    } else if fallback_scheduler != Scheduler::SCHEDULER_COUNT {
-        Some(fallback_scheduler)
-    } else {
-        None
+    if let Some(steps) = params.steps {
+        opt.set_int(&key_with_prefix(prefix, "steps"), steps as i64)?;
+    }
+    if let Some(eta) = params.eta
+        && eta.is_finite()
+    {
+        opt.set_float(&key_with_prefix(prefix, "eta"), eta as f64)?;
+    }
+    let scheduler = match params.scheduler {
+        Some(scheduler) if scheduler != Scheduler::SCHEDULER_COUNT => Some(scheduler),
+        _ if fallback_scheduler != Scheduler::SCHEDULER_COUNT => Some(fallback_scheduler),
+        _ => None,
     };
     if let Some(scheduler) = scheduler {
         let name = scheduler_name(scheduler).ok_or(DiffusionError::Forward)?;
         opt.set_str(&key_with_prefix(prefix, "scheduler"), &cstring(name))?;
     }
-    if !params.sigmas.is_empty() {
-        opt.set_floats(&key_with_prefix(prefix, "sigmas"), &params.sigmas)?;
+    if let Some(sigmas) = &params.sigmas
+        && !sigmas.is_empty()
+    {
+        opt.set_floats(&key_with_prefix(prefix, "sigmas"), sigmas)?;
     }
 
-    opt.set_float(
-        &key_with_prefix(prefix, "guidance.txt_cfg"),
-        params.cfg_scale as f64,
-    )?;
-    // Non-finite values are the Rust-side "auto" sentinel and must be omitted:
-    // upstream keeps its own INFINITY default and rejects non-finite floats.
-    if params.img_cfg_scale.is_finite() {
+    if let Some(cfg_scale) = params.cfg_scale {
         opt.set_float(
-            &key_with_prefix(prefix, "guidance.img_cfg"),
-            params.img_cfg_scale as f64,
+            &key_with_prefix(prefix, "guidance.txt_cfg"),
+            cfg_scale as f64,
         )?;
     }
-    opt.set_float(
-        &key_with_prefix(prefix, "guidance.distilled_guidance"),
-        params.guidance as f64,
-    )?;
+    // Non-finite values are the Rust-side "auto" sentinel and must be omitted:
+    // upstream keeps its own INFINITY default and rejects non-finite floats.
+    if let Some(img_cfg_scale) = params.img_cfg_scale
+        && img_cfg_scale.is_finite()
+    {
+        opt.set_float(
+            &key_with_prefix(prefix, "guidance.img_cfg"),
+            img_cfg_scale as f64,
+        )?;
+    }
+    if let Some(guidance) = params.guidance {
+        opt.set_float(
+            &key_with_prefix(prefix, "guidance.distilled_guidance"),
+            guidance as f64,
+        )?;
+    }
     // `sample.guidance.slg.*` is rejected by the options C API outside DGL
-    // workflows, so omit it when SLG is disabled (`slg_scale == 0.0`).
-    if params.slg_scale != 0.0 {
+    // workflows, so omit it when SLG is unset or disabled (`slg_scale == 0.0`).
+    if let Some(slg_scale) = params.slg_scale
+        && slg_scale != 0.0
+    {
         opt.set_float(
             &key_with_prefix(prefix, "guidance.slg.scale"),
-            params.slg_scale as f64,
+            slg_scale as f64,
         )?;
-        if !params.skip_layer.is_empty() {
-            opt.set_ints(
-                &key_with_prefix(prefix, "guidance.slg.layers"),
-                &params.skip_layer,
+        if let Some(skip_layer) = &params.skip_layer
+            && !skip_layer.is_empty()
+        {
+            opt.set_ints(&key_with_prefix(prefix, "guidance.slg.layers"), skip_layer)?;
+        }
+        if let Some(skip_layer_start) = params.skip_layer_start {
+            opt.set_float(
+                &key_with_prefix(prefix, "guidance.slg.layer_start"),
+                skip_layer_start as f64,
             )?;
         }
-        opt.set_float(
-            &key_with_prefix(prefix, "guidance.slg.layer_start"),
-            params.skip_layer_start as f64,
-        )?;
-        opt.set_float(
-            &key_with_prefix(prefix, "guidance.slg.layer_end"),
-            params.skip_layer_end as f64,
-        )?;
+        if let Some(skip_layer_end) = params.skip_layer_end {
+            opt.set_float(
+                &key_with_prefix(prefix, "guidance.slg.layer_end"),
+                skip_layer_end as f64,
+            )?;
+        }
     }
 
     if shifted_timestep != 0 {
@@ -3087,10 +3141,10 @@ fn apply_hires_params(
     params: &HiresParams,
     custom_model: Option<&CLibPath>,
 ) -> Result<(), DiffusionError> {
-    opt.set_bool(
-        "hires.enabled",
-        upscaler != Upscaler::SD_HIRES_UPSCALER_NONE,
-    )?;
+    if upscaler == Upscaler::SD_HIRES_UPSCALER_NONE {
+        return Ok(());
+    }
+    opt.set_bool("hires.enabled", true)?;
     opt.set_str("hires.upscaler", &cstring(upscaler_wire_name(upscaler)))?;
     if let Some(model) = custom_model {
         set_optional_path(opt, "hires.model_path", model)?;
@@ -3108,6 +3162,9 @@ fn apply_hires_params(
 }
 
 fn apply_tiling_params(opt: &Opt, model_config: &ModelConfig) -> Result<(), DiffusionError> {
+    if !model_config.vae_tiling && !model_config.vae_temporal_tiling {
+        return Ok(());
+    }
     opt.set_bool("vae_tiling.enabled", model_config.vae_tiling)?;
     opt.set_bool(
         "vae_tiling.temporal_tiling",
@@ -3490,7 +3547,7 @@ fn gen_img_maybe_progress(
     sender: Option<Sender<Progress>>,
     ext_sender: Option<Sender<ExtProgress>>,
 ) -> Result<(), DiffusionError> {
-    let files = output_files(config.output.as_deref(), config.batch_count);
+    let files = output_files(config.output.as_deref(), config.batch_count.unwrap_or(1));
 
     let has_init_image = config.init_img.is_present();
     let has_mask_image = config.mask_img.is_present();
@@ -3506,18 +3563,30 @@ fn gen_img_maybe_progress(
     if config.clip_skip != ClipSkip::Unspecified {
         opt.set_int("clip_skip", config.clip_skip as i64)?;
     }
-    opt.set_int("width", config.width as i64)?;
-    opt.set_int("height", config.height as i64)?;
-    opt.set_float("strength", config.strength as f64)?;
-    opt.set_int("seed", config.seed)?;
-    opt.set_int("batch_count", config.batch_count as i64)?;
+    if let Some(width) = config.width {
+        opt.set_int("width", width as i64)?;
+    }
+    if let Some(height) = config.height {
+        opt.set_int("height", height as i64)?;
+    }
+    if let Some(strength) = config.strength {
+        opt.set_float("strength", strength as f64)?;
+    }
+    if let Some(seed) = config.seed {
+        opt.set_int("seed", seed)?;
+    }
+    if let Some(batch_count) = config.batch_count {
+        opt.set_int("batch_count", batch_count as i64)?;
+    }
     // The C API treats the presence of this key as an explicit request for the
     // Qwen Image Layered model and rejects it for every other model. Omit it at
     // the upstream default, which stable-diffusion.cpp already applies.
     if config.qwen_image_layers != DEFAULT_QWEN_IMAGE_LAYERS {
         opt.set_int("qwen_image_layers", config.qwen_image_layers as i64)?;
     }
-    opt.set_float("control_strength", config.control_strength as f64)?;
+    if let Some(control_strength) = config.control_strength {
+        opt.set_float("control_strength", control_strength as f64)?;
+    }
     if !model_config.photo_maker.is_empty()
         || config.pm_style_strength != DEFAULT_PM_STYLE_STRENGTH
     {
@@ -3683,16 +3752,30 @@ fn gen_video_maybe_progress(
     if config.clip_skip != ClipSkip::Unspecified {
         opt.set_int("clip_skip", config.clip_skip as i64)?;
     }
-    opt.set_int("width", config.width as i64)?;
-    opt.set_int("height", config.height as i64)?;
-    opt.set_float("strength", config.strength as f64)?;
-    opt.set_int("seed", config.seed)?;
-    opt.set_int("video_frames", config.video_frames as i64)?;
+    if let Some(width) = config.width {
+        opt.set_int("width", width as i64)?;
+    }
+    if let Some(height) = config.height {
+        opt.set_int("height", height as i64)?;
+    }
+    if let Some(strength) = config.strength {
+        opt.set_float("strength", strength as f64)?;
+    }
+    if let Some(seed) = config.seed {
+        opt.set_int("seed", seed)?;
+    }
+    if let Some(video_frames) = config.video_frames {
+        opt.set_int("video_frames", video_frames as i64)?;
+    }
     if config.fps > 0 {
         opt.set_int("fps", config.fps as i64)?;
     }
-    opt.set_float("moe_boundary", config.moe_boundary as f64)?;
-    opt.set_float("vace_strength", config.vace_strength as f64)?;
+    if let Some(moe_boundary) = config.moe_boundary {
+        opt.set_float("moe_boundary", moe_boundary as f64)?;
+    }
+    if let Some(vace_strength) = config.vace_strength {
+        opt.set_float("vace_strength", vace_strength as f64)?;
+    }
     opt.set_bool(
         "circular_x",
         model_config.circular || model_config.circular_x,
@@ -4072,23 +4155,29 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(video_config.fps, 24);
-        assert_eq!(video_config.sample_params.img_cfg_scale, 2.0);
-        assert_eq!(video_config.sample_params.sigmas, vec![1.0, 0.5]);
-        assert_eq!(video_config.high_noise_sample_params.img_cfg_scale, 1.5);
+        assert_eq!(video_config.sample_params.img_cfg_scale, Some(2.0));
+        assert_eq!(video_config.sample_params.sigmas, Some(vec![1.0, 0.5]));
+        assert_eq!(
+            video_config.high_noise_sample_params.img_cfg_scale,
+            Some(1.5)
+        );
         assert_eq!(
             video_config.high_noise_sample_params.sigmas,
-            vec![1.0, 0.25]
+            Some(vec![1.0, 0.25])
         );
         assert_eq!(
             video_config.high_noise_sample_params.scheduler,
-            Scheduler::KARRAS_SCHEDULER
+            Some(Scheduler::KARRAS_SCHEDULER)
         );
         assert_eq!(video_config.hires_params.1.custom_sigmas, vec![1.0, 0.5]);
 
         let rebuilt = VideoConfigBuilder::from(video_config).build().unwrap();
         assert_eq!(rebuilt.fps, 24);
-        assert_eq!(rebuilt.sample_params.sigmas, vec![1.0, 0.5]);
-        assert_eq!(rebuilt.high_noise_sample_params.sigmas, vec![1.0, 0.25]);
+        assert_eq!(rebuilt.sample_params.sigmas, Some(vec![1.0, 0.5]));
+        assert_eq!(
+            rebuilt.high_noise_sample_params.sigmas,
+            Some(vec![1.0, 0.25])
+        );
         assert_eq!(rebuilt.hires_params.1.custom_sigmas, vec![1.0, 0.5]);
 
         let image_config = ConfigBuilder::default()
@@ -4104,7 +4193,7 @@ mod tests {
             PathBuf::from("./pulid-id.safetensors")
         );
         assert_eq!(image_config.pulid_id_weight, 0.75);
-        assert_eq!(image_config.sample_params.img_cfg_scale, 2.5);
+        assert_eq!(image_config.sample_params.img_cfg_scale, Some(2.5));
         assert_eq!(image_config.qwen_image_layers, 5);
 
         let taylor = TaylorSeerCacheParamsBuilder::default()
@@ -4164,6 +4253,106 @@ mod tests {
         .unwrap();
         super::apply_hires_params(&video_opt, Upscaler::SD_HIRES_UPSCALER_NONE, &hires, None)
             .unwrap();
+    }
+
+    #[test]
+    fn test_sample_params_default_none_and_validation() {
+        let defaults = super::SampleParams::default();
+        assert_eq!(defaults.sampling_method, None);
+        assert_eq!(defaults.steps, None);
+        assert_eq!(defaults.eta, None);
+        assert_eq!(defaults.scheduler, None);
+        assert_eq!(defaults.sigmas, None);
+        assert_eq!(defaults.cfg_scale, None);
+        assert_eq!(defaults.img_cfg_scale, None);
+        assert_eq!(defaults.guidance, None);
+        assert_eq!(defaults.slg_scale, None);
+        assert_eq!(defaults.skip_layer, None);
+        assert_eq!(defaults.skip_layer_start, None);
+        assert_eq!(defaults.skip_layer_end, None);
+
+        assert!(matches!(
+            SampleParamsBuilder::default().steps(0).build(),
+            Err(ConfigBuilderError::ValidationError(_))
+        ));
+
+        let explicit = SampleParamsBuilder::default()
+            .sampling_method(SampleMethod::EULER_SAMPLE_METHOD)
+            .steps(12)
+            .eta(0.5_f32)
+            .scheduler(Scheduler::KARRAS_SCHEDULER)
+            .sigmas(vec![1.0, 0.5, 0.0])
+            .cfg_scale(4.5_f32)
+            .img_cfg_scale(2.0_f32)
+            .guidance(3.0_f32)
+            .build()
+            .unwrap();
+        let image_opt = super::Opt::image().unwrap();
+        super::apply_sample_params(
+            &image_opt,
+            &explicit,
+            "sample",
+            &super::CLibString::default(),
+            0,
+            f32::INFINITY,
+            Scheduler::SCHEDULER_COUNT,
+            false,
+        )
+        .unwrap();
+
+        let video_opt = super::Opt::video().unwrap();
+        super::apply_sample_params(
+            &video_opt,
+            &explicit,
+            "high_noise_sample",
+            &super::CLibString::default(),
+            0,
+            f32::INFINITY,
+            Scheduler::SCHEDULER_COUNT,
+            true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_remaining_params_default_to_none() {
+        let model_default = ModelConfigBuilder::default()
+            .model(PathBuf::from("./test.ckpt"))
+            .build()
+            .unwrap();
+        assert_eq!(model_default.n_threads, None);
+
+        let model_explicit = ModelConfigBuilder::default()
+            .model(PathBuf::from("./test.ckpt"))
+            .n_threads(4)
+            .build()
+            .unwrap();
+        assert_eq!(model_explicit.n_threads, Some(4));
+
+        let model_reset = ModelConfigBuilder::default()
+            .model(PathBuf::from("./test.ckpt"))
+            .n_threads(4)
+            .n_threads(0)
+            .build()
+            .unwrap();
+        assert_eq!(model_reset.n_threads, None);
+
+        let image_default = ConfigBuilder::default().prompt("cat").build().unwrap();
+        assert_eq!(image_default.strength, None);
+        assert_eq!(image_default.control_strength, None);
+        assert_eq!(image_default.height, None);
+        assert_eq!(image_default.width, None);
+        assert_eq!(image_default.seed, None);
+        assert_eq!(image_default.batch_count, None);
+
+        let video_default = VideoConfigBuilder::default().prompt("cat").build().unwrap();
+        assert_eq!(video_default.strength, None);
+        assert_eq!(video_default.height, None);
+        assert_eq!(video_default.width, None);
+        assert_eq!(video_default.seed, None);
+        assert_eq!(video_default.video_frames, None);
+        assert_eq!(video_default.moe_boundary, None);
+        assert_eq!(video_default.vace_strength, None);
     }
 
     #[test]

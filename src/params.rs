@@ -351,7 +351,7 @@ mod tests {
             serde_json::from_str(r#"{"max_vram":-1.5,"enable_mmap":true}"#).unwrap();
         let mut builder = ModelConfigBuilder::default();
         defaults.apply_to(&mut builder);
-        builder.model("model.gguf").enable_mmap(false);
+        builder.model(PathBuf::from("model.gguf")).enable_mmap(false);
         assert!(builder.build().is_ok());
     }
 }
