@@ -3,7 +3,7 @@ use std::{
     sync::{OnceLock, RwLock},
 };
 
-use hf_hub::api::sync::{ApiBuilder, ApiError};
+use hf_hub::{HFClient, HFClientSync, HFError, split_id};
 
 static TOKEN: OnceLock<RwLock<String>> = OnceLock::new();
 
@@ -15,11 +15,14 @@ pub fn set_hf_token(token: &str) {
 }
 
 /// Download file from huggingface hub
-pub fn download_file_hf_hub(repo: &str, file: &str) -> Result<PathBuf, ApiError> {
+pub fn download_file_hf_hub(repo: &str, file: &str) -> Result<PathBuf, HFError> {
     let token = TOKEN.get().map(|token| token.read().unwrap().to_owned());
-    let repo = ApiBuilder::new()
-        .with_token(token)
-        .build()?
-        .model(repo.to_string());
-    repo.get(file)
+    let mut builder = HFClient::builder();
+    if let Some(token) = token {
+        builder = builder.token(token);
+    }
+    let inner = builder.build()?;
+    let client = HFClientSync::from_inner(inner)?;
+    let (owner, name) = split_id(repo);
+    client.model(owner, name).download_file().filename(file).send()
 }

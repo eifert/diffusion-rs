@@ -36,6 +36,6 @@ vulkan = []
 sycl = []
 
 [build-dependencies]
-cmake = "0.1.51"
-bindgen = "0.71.1"
+cmake = "0.1.58"
+bindgen = "0.73"
 filetime = "0.2"

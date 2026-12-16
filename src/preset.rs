@@ -1,10 +1,12 @@
 use derive_builder::Builder;
-use hf_hub::api::sync::ApiError;
+use hf_hub::HFError;
 use strum::{EnumDiscriminants, EnumString, VariantNames};
 use subenum::subenum;
 
 use crate::{
-    api::{Config, ConfigBuilder, ConfigBuilderError, ModelConfig, ModelConfigBuilder},
+    api::{
+        ConfigBuilderError, ImageConfig, ImageConfigBuilder, ModelConfig, ModelConfigBuilder,
+    },
     preset_builder::{
         anima, anima2, chroma, chroma_radiance, diff_instruct_star, dream_shaper_xl_2_1_turbo,
         ernie_image, ernie_image_turbo, flux_1_dev, flux_1_mini, flux_1_schnell, flux_2_dev,
@@ -316,7 +318,7 @@ pub enum Preset {
 }
 
 impl Preset {
-    fn try_configs_builder(self) -> Result<(ConfigBuilder, ModelConfigBuilder), ApiError> {
+    fn try_configs_builder(self) -> Result<(ImageConfigBuilder, ModelConfigBuilder), HFError> {
         match self {
             Preset::StableDiffusion1_4 => stable_diffusion_1_4(),
             Preset::StableDiffusion1_5 => stable_diffusion_1_5(),
@@ -361,13 +363,13 @@ impl Preset {
 }
 
 /// Configs tuple used by [crate::modifier]
-pub type ConfigsBuilder = (ConfigBuilder, ModelConfigBuilder);
+pub type ConfigsBuilder = (ImageConfigBuilder, ModelConfigBuilder);
 
 /// Returned by [PresetBuilder::build]
-pub type Configs = (Config, ModelConfig);
+pub type Configs = (ImageConfig, ModelConfig);
 
 /// Helper functions that modifies the [ConfigBuilder] See [crate::modifier]
-type ModifierFunction = dyn FnOnce(ConfigsBuilder) -> Result<ConfigsBuilder, ApiError>;
+type ModifierFunction = dyn FnOnce(ConfigsBuilder) -> Result<ConfigsBuilder, HFError>;
 
 #[derive(Builder)]
 #[builder(
@@ -388,7 +390,7 @@ impl PresetBuilder {
     /// Add modifier that will apply in sequence
     pub fn with_modifier<F>(mut self, f: F) -> Self
     where
-        F: FnOnce(ConfigsBuilder) -> Result<ConfigsBuilder, ApiError> + 'static,
+        F: FnOnce(ConfigsBuilder) -> Result<ConfigsBuilder, HFError> + 'static,
     {
         if self.modifiers.is_none() {
             self.modifiers = Some(Vec::new());
@@ -401,7 +403,7 @@ impl PresetBuilder {
         let preset = self.internal_build()?;
         let configs: ConfigsBuilder = preset
             .try_into()
-            .map_err(|err: ApiError| ConfigBuilderError::ValidationError(err.to_string()))?;
+            .map_err(|err: HFError| ConfigBuilderError::ValidationError(err.to_string()))?;
         let config = configs.0.build()?;
         let config_model = configs.1.build()?;
 
@@ -410,7 +412,7 @@ impl PresetBuilder {
 }
 
 impl TryFrom<PresetConfig> for ConfigsBuilder {
-    type Error = ApiError;
+    type Error = HFError;
 
     fn try_from(value: PresetConfig) -> Result<Self, Self::Error> {
         let mut configs_builder = value.preset.try_configs_builder()?;
@@ -440,12 +442,12 @@ mod tests {
     static PROMPT: &str = "a lovely dinosaur made by crochet";
 
     fn run(preset: Preset) {
-        let (config, mut model_config) = PresetBuilder::default()
+        let (config, model_config) = PresetBuilder::default()
             .preset(preset)
             .prompt(PROMPT)
             .build()
             .unwrap();
-        gen_img(&config, &mut model_config).unwrap();
+        gen_img(&config, &model_config).unwrap();
     }
 
     #[ignore]

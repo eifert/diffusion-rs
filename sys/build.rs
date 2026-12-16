@@ -39,11 +39,6 @@ fn main() {
     // Bindgen
     let bindings = bindgen::Builder::default()
         .header("wrapper.h")
-        // Parse as C++ so bindgen emits the mangled `#[link_name]` for the
-        // internal enum helpers in src/core/option_types.h, which are compiled
-        // with C++ linkage (that header has no `extern "C"`).
-        .clang_arg("-x")
-        .clang_arg("c++")
         .clang_arg("-I./stable-diffusion.cpp")
         .clang_arg("-I./stable-diffusion.cpp/include")
         .clang_arg("-I./stable-diffusion.cpp/ggml/include")

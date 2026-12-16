@@ -144,6 +144,7 @@ impl Opt {
         check(status, &Self::context(key))
     }
 
+    #[allow(dead_code)]
     pub(super) fn set_ints(&self, key: &str, values: &[i32]) -> Result<(), DiffusionError> {
         let key_c = Self::key(key);
         let status = unsafe {
@@ -199,6 +200,13 @@ impl Opt {
         };
         check(status, &Self::context(key))
     }
+
+    #[allow(dead_code)]
+    pub(super) fn unset(&self, key: &str) -> Result<(), DiffusionError> {
+        let key_c = Self::key(key);
+        let status = unsafe { sys::sd_opt_unset(self.ptr, key_c.as_ptr()) };
+        check(status, &format!("unset option `{key}`"))
+    }
 }
 
 impl Drop for Opt {
@@ -216,7 +224,7 @@ pub(super) struct Tensor {
 }
 
 impl Tensor {
-    fn from_bytes(
+    pub(super) fn from_bytes(
         tensor_type: sys::sd_tensor_type_t,
         shape: &[i64],
         data: &[u8],
@@ -329,7 +337,14 @@ impl Tensor {
         self.ptr
     }
 
-    #[allow(dead_code)]
+    pub(super) fn retain_ptr(ptr: *const sys::sd_tensor_t) -> Option<Self> {
+        if ptr.is_null() {
+            return None;
+        }
+        let retained = unsafe { sys::sd_tensor_retain(ptr) };
+        (!retained.is_null()).then_some(Self { ptr: retained })
+    }
+
     pub(super) fn view(&self) -> TensorView {
         TensorView { ptr: self.ptr }
     }
@@ -491,7 +506,6 @@ impl SdResult {
         TensorView::from_ptr(audio.data)?.into_audio(audio.sample_rate)
     }
 
-    #[allow(dead_code)]
     pub(super) fn fps(&self) -> i32 {
         unsafe { sys::sd_result_get_fps(self.ptr) }
     }

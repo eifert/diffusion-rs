@@ -5,8 +5,9 @@ use clap::{Parser, ValueEnum};
 
 use diffusion_rs::{
     api::{
-        DbCacheParamsBuilder, EasyCacheParamsBuilder, HiresParamsBuilder, PreviewType,
-        SpectrumCacheParamsBuilder, UCacheParamsBuilder, Upscaler, gen_img,
+        CacheConfig, DbCacheParamsBuilder, EasyCacheParamsBuilder, HiresConfigBuilder,
+        HiresUpscaler, PreviewMode as ApiPreviewMode, SpectrumCacheParamsBuilder,
+        UCacheParamsBuilder, VaeTilingConfigBuilder, gen_img,
     },
     preset::{
         Anima2Weight, AnimaWeight, ChromaRadianceWeight, ChromaWeight, DiffInstructStarWeight,
@@ -149,7 +150,7 @@ fn main() {
     }
     println!();
 
-    let (config, mut model_config) = PresetBuilder::default()
+    let (config, model_config) = PresetBuilder::default()
         .preset(preset)
         .prompt(&args.prompt)
         .with_modifier(move |(mut config, mut model_config)| {
@@ -165,9 +166,9 @@ fn main() {
                 config.steps(*steps);
             }
 
-            config.seed(args.seed);
+            config.seed(i64::from(args.seed));
 
-            model_config.max_vram(args.max_vram);
+            model_config.max_vram_gb(args.max_vram);
 
             if let Some(width) = args.width {
                 config.width(width);
@@ -183,58 +184,58 @@ fn main() {
 
             if args.low_vram {
                 model_config
-                    .clip_on_cpu(true)
-                    .vae_tiling(true)
-                    .flash_attention(true)
-                    .offload_params_to_cpu(true);
+                    .backend("te=cpu")
+                    .flash_attn(true)
+                    .params_backend("*=cpu");
+                config.vae_tiling(VaeTilingConfigBuilder::default().enabled(true).build().unwrap());
             }
 
             match args.preview {
-                Some(PreviewMode::Fast) => config.preview_mode(PreviewType::PREVIEW_PROJ),
-                Some(PreviewMode::Accurate) => config.preview_mode(PreviewType::PREVIEW_VAE),
-                None => config.preview_mode(PreviewType::PREVIEW_NONE),
+                Some(PreviewMode::Fast) => config.preview_mode(ApiPreviewMode::Proj),
+                Some(PreviewMode::Accurate) => config.preview_mode(ApiPreviewMode::Vae),
+                None => config.preview_mode(ApiPreviewMode::None),
             };
 
             if let Some(cache) = args.cache {
-                match cache {
+                let cache_cfg = match cache {
                     CacheMode::UCACHE => {
-                        config.ucache_caching(UCacheParamsBuilder::default().build().unwrap())
+                        CacheConfig::UCache(UCacheParamsBuilder::default().build().unwrap())
                     }
-                    CacheMode::EASYCACHE => config
-                        .easy_cache_caching(EasyCacheParamsBuilder::default().build().unwrap()),
+                    CacheMode::EASYCACHE => {
+                        CacheConfig::EasyCache(EasyCacheParamsBuilder::default().build().unwrap())
+                    }
                     CacheMode::DBCACHE => {
-                        config.db_cache_caching(DbCacheParamsBuilder::default().build().unwrap())
+                        CacheConfig::DbCache(DbCacheParamsBuilder::default().build().unwrap())
                     }
-                    CacheMode::TAYLORSEER => config.taylor_seer_caching(),
+                    CacheMode::TAYLORSEER => CacheConfig::TaylorSeer(Default::default()),
                     CacheMode::CACHEDIT => {
-                        config.cache_dit_caching(DbCacheParamsBuilder::default().build().unwrap())
+                        CacheConfig::CacheDit(DbCacheParamsBuilder::default().build().unwrap())
                     }
-                    CacheMode::SPECTRUM => config
-                        .spectrum_caching(SpectrumCacheParamsBuilder::default().build().unwrap()),
+                    CacheMode::SPECTRUM => {
+                        CacheConfig::Spectrum(SpectrumCacheParamsBuilder::default().build().unwrap())
+                    }
                 };
+                config.cache(cache_cfg);
 
                 if let Some(upscaler) = args.upscaler {
                     let converted = match upscaler {
-                        UpscalerMode::Latent => Upscaler::SD_HIRES_UPSCALER_LATENT,
-                        UpscalerMode::LatentNearest => Upscaler::SD_HIRES_UPSCALER_LATENT_NEAREST,
-                        UpscalerMode::LatentNearestExact => {
-                            Upscaler::SD_HIRES_UPSCALER_LATENT_NEAREST_EXACT
-                        }
-                        UpscalerMode::LatentAntialiased => {
-                            Upscaler::SD_HIRES_UPSCALER_LATENT_ANTIALIASED
-                        }
-                        UpscalerMode::LatentBicubic => Upscaler::SD_HIRES_UPSCALER_LATENT_BICUBIC,
+                        UpscalerMode::Latent => HiresUpscaler::Latent,
+                        UpscalerMode::LatentNearest => HiresUpscaler::LatentNearest,
+                        UpscalerMode::LatentNearestExact => HiresUpscaler::LatentNearestExact,
+                        UpscalerMode::LatentAntialiased => HiresUpscaler::LatentAntialiased,
+                        UpscalerMode::LatentBicubic => HiresUpscaler::LatentBicubic,
                         UpscalerMode::LatentBicubicAntialiased => {
-                            Upscaler::SD_HIRES_UPSCALER_LATENT_BICUBIC_ANTIALIASED
+                            HiresUpscaler::LatentBicubicAntialiased
                         }
-                        UpscalerMode::Lanczos => Upscaler::SD_HIRES_UPSCALER_LANCZOS,
-                        UpscalerMode::Nearest => Upscaler::SD_HIRES_UPSCALER_NEAREST,
+                        UpscalerMode::Lanczos => HiresUpscaler::Lanczos,
+                        UpscalerMode::Nearest => HiresUpscaler::Nearest,
                     };
-                    let params = HiresParamsBuilder::default()
+                    let hires = HiresConfigBuilder::default()
+                        .upscaler(converted)
                         .scale(args.upscaler_scale)
                         .build()
                         .unwrap();
-                    model_config.hires_params(converted, params, None);
+                    config.hires(hires);
                 }
             }
             config.preview_output(preview_filename);
@@ -243,7 +244,7 @@ fn main() {
         })
         .build()
         .unwrap();
-    gen_img(&config, &mut model_config).unwrap();
+    gen_img(&config, &model_config).unwrap();
 
     println!();
     timer.print_elapsed_time();
