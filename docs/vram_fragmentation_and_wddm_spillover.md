@@ -71,3 +71,16 @@ Re-running MiniMax-H3 (`544x736`, `73` frames, `8` steps, 3 forward-mode LoRAs) 
 - **Shared GPU Memory is benign**: The Shared GPU Memory reported by Windows Task Manager comes from the `~142 MiB` runtime baseline plus `hipHostRegister` pinned host buffers used by background `model prefetch` (`12,044.12 MiB` queued for phase 3, `2,336.70 MiB` queued for phase 4), not spilled device allocations.
 - **Step timing**: Step 1 took `92.9 s` (`20:22:27.670` -> `20:24:00.609`) due to first-run ROCm/rocBLAS kernel warmup and concurrent phase 4 prefetch; steady-state Step 2 dropped to `49.1 s` (`20:24:00.809` -> `20:24:49.888`).
 - **Chunk budget behavior**: At `544x736x73f`, individual FFN/QKV projections are already below the `1 GiB` chunk budget, so `minimax_h3` compute buffer size remained `4,160.06 MiB` (the cap still protects higher resolutions/frame counts or smaller configured budgets).
+
+## Final Resolution & Benchmark Results
+
+5. **Absolute DXGI shared-memory snapshot on `graph_compute` start** (`ggml` commit `3f531623`):
+   - Added `ggml_cuda_dxgi_log_snapshot()` at `graph_compute` entry (warning whenever DXGI `NON_LOCAL` usage is `>= 256 MiB`).
+   - On Windows WDDM, `hipMalloc` only reserves GPUVA while `hipMemcpy` (weight upload) commits physical pages. A delta-only check on `alloc_buffer` / `graph_compute` therefore missed weight blocks that WDDM had already demoted to Shared GPU Memory prior to `graph_compute` — explaining why a fresh reboot ran fast even with `dmad_minimax_h3_4step_full_critic` (`~1.32 GiB` across `624` tensors), whereas uptime/heap fragmentation pushed total demand over the WDDM cliff.
+
+Re-running with `minimax_h3_attn_chunk_budget=0.5` and `--max-vram -2.0` (with all 3 forward-mode LoRAs including `dmad_minimax_h3_4step_full_critic`) resolved the spillover:
+
+- **Compute buffer under 4 GiB**: `minimax_h3` compute buffer shrank from `4,160.06 MiB` to **`3,155.31 MiB`** at `544x736x73f` (and **`2,643.31 MiB`** at `512x512x73f`).
+- **4x–7x speedup**: Step time dropped from `49-93 s/step` to **`12.7-12.9 s/step`** at `544x736x73f` (`111.27 s` for 8 steps, `134.44 s` end-to-end) and **`8.3-8.4 s/step`** on a consecutive `512x512x73f` run in the same process.
+- **Zero WDDM spillover**: Zero `WDDM shared-mem snapshot` (`>= 256 MiB`) or `WDDM shared-mem growth` (`>= 16 MiB`) warnings fired across both consecutive runs, with `ggml_cuda_pool_leg::clear()` freeing cached op pools and captured HIP graphs (`31`, `2,203`, and `253` graphs) cleanly between phases.
+- **Recommended configuration**: Use `minimax_h3_attn_chunk_budget=0.5` and `--max-vram -2.0` on 24 GiB Windows ROCm/WDDM GPUs when running MiniMax-H3 with multiple forward-mode LoRAs.
