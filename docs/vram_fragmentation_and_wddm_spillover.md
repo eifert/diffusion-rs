@@ -58,3 +58,16 @@ From the execution log:
    - In `ggml_cuda_pool_leg::alloc()` (on cache miss) and `ggml_cuda_take_reusable_buffer()`, flush cached pools proactively when free dedicated VRAM headroom drops below `256 MiB` or cannot fit the allocation, preventing WDDM from spilling to Shared GPU Memory.
 3. **Apply `minimax_h3_attn_chunk_budget` to MiniMax-H3 FFN and QKV projections** (`stable-diffusion.cpp`):
    - Cap `chunk_budget` in `MLP::forward()` and `Attention::project_qkv()` using the configured `chunk_budget_gib` (default `2.0 GiB`, or `1.0 GiB` when `minimax_h3_attn_chunk_budget=1.0` is set), reducing peak contiguous compute buffer size and per-op scratch pressure.
+
+## Verification & DXGI Spillover Instrumentation Results
+
+4. **DXGI `LOCAL` + `NON_LOCAL` spillover diagnostic logging** (`ggml` commit `26d25e38`):
+   - Added `ggml_cuda_dxgi_query_usage()` / `ggml_cuda_dxgi_log_spillover()` around `ggml_backend_cuda_alloc_buffer`, `ggml_cuda_pool_leg::alloc`, and `ggml_backend_cuda_graph_compute` to log whenever Windows DXGI `NON_LOCAL` (Shared GPU Memory) grows by `>= 16 MiB` during a single allocation or graph execution. Kept permanently as a low-noise diagnostic.
+
+Re-running MiniMax-H3 (`544x736`, `73` frames, `8` steps, 3 forward-mode LoRAs) with the instrumentation confirmed:
+
+- **Pool clearing works**: `ggml_cuda_pool_leg::clear()` fired cleanly between phases (invalidating `31` captured HIP graphs after `vae_encode`).
+- **No active WDDM VRAM spillover during `minimax_h3`**: Zero `WDDM shared-mem growth` warnings fired during `minimax_h3` weight loading (`13,650.45 MiB`), compute buffer allocation (`4,160.06 MiB`), `pool_leg` scratch allocations, or `graph_compute`.
+- **Shared GPU Memory is benign**: The Shared GPU Memory reported by Windows Task Manager comes from the `~142 MiB` runtime baseline plus `hipHostRegister` pinned host buffers used by background `model prefetch` (`12,044.12 MiB` queued for phase 3, `2,336.70 MiB` queued for phase 4), not spilled device allocations.
+- **Step timing**: Step 1 took `92.9 s` (`20:22:27.670` -> `20:24:00.609`) due to first-run ROCm/rocBLAS kernel warmup and concurrent phase 4 prefetch; steady-state Step 2 dropped to `49.1 s` (`20:24:00.809` -> `20:24:49.888`).
+- **Chunk budget behavior**: At `544x736x73f`, individual FFN/QKV projections are already below the `1 GiB` chunk budget, so `minimax_h3` compute buffer size remained `4,160.06 MiB` (the cap still protects higher resolutions/frame counts or smaller configured budgets).
