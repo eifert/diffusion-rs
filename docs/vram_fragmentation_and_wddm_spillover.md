@@ -84,3 +84,31 @@ Re-running with `minimax_h3_attn_chunk_budget=0.5` and `--max-vram -2.0` (with a
 - **4x–7x speedup**: Step time dropped from `49-93 s/step` to **`12.7-12.9 s/step`** at `544x736x73f` (`111.27 s` for 8 steps, `134.44 s` end-to-end) and **`8.3-8.4 s/step`** on a consecutive `512x512x73f` run in the same process.
 - **Zero WDDM spillover**: Zero `WDDM shared-mem snapshot` (`>= 256 MiB`) or `WDDM shared-mem growth` (`>= 16 MiB`) warnings fired across both consecutive runs, with `ggml_cuda_pool_leg::clear()` freeing cached op pools and captured HIP graphs (`31`, `2,203`, and `253` graphs) cleanly between phases.
 - **Recommended configuration**: Use `minimax_h3_attn_chunk_budget=0.5` and `--max-vram -2.0` on 24 GiB Windows ROCm/WDDM GPUs when running MiniMax-H3 with multiple forward-mode LoRAs.
+
+## Coalescing VRAM Arena (Single-Slab Allocator)
+
+### Motivation
+
+Even with `pool_leg` clearing and DXGI pre-flushing, consecutive/long-uptime runs and larger models (such as the `20,083.17 MiB` `minimax_h3_fl2va_pruned_int8_convrot.safetensors`) still hit WDDM heap fragmentation when individual weight and compute allocations go directly through `hipMalloc`. Freed weight blocks scattered across the address space prevent subsequent multi-hundred-MiB allocations from finding a contiguous region.
+
+### Design & Commits
+
+1. **Runtime-sized single-slab coalescing VRAM arena** (`ggml` commit `16f07c24`):
+   - Added `ggml_cuda_vram_arena` (single-slab best-fit coalescing allocator with 256-byte alignment) wired into `ggml_cuda_device_malloc` / `ggml_cuda_device_free` and configurable at runtime via `ggml_backend_cuda_set_arena_size()`.
+2. **Automatic `--max-vram` sizing** (`stable-diffusion.cpp` commit `799405d`):
+   - Wired `MaxVramAssignment::bytes_for_backend()` into `sd_backend_set_arena_size()` so the arena reserves the configured VRAM budget up front in one contiguous allocation.
+3. **Contiguous free reporting and immediate coalescing** (`ggml` commit `f17c039c`):
+   - Updated `ggml_backend_cuda_get_buffer_cache_memory()` to report `largest_free` (the largest contiguous free block in the arena) as `*free` so `residency_capacity.cpp` sees true contiguous headroom rather than fragmented total free bytes.
+   - Bypassed `ggml_cuda_reusable_buffers` when the arena is active so freed buffers return immediately to `arena.free()` and coalesce with adjacent free blocks.
+   - Added `GGML_LOG_DEBUG` fragmentation stats in `ggml_cuda_vram_arena::alloc()` on allocation failure.
+4. **Rate-limited DXGI snapshot logging** (`ggml` commit `801379b7`):
+   - Delta-gated `ggml_cuda_dxgi_log_snapshot()` to only log at `DEBUG` when DXGI `NON_LOCAL` usage crosses `256 MiB` or changes by `>= 64 MiB`, eliminating per-graph log spam during `vae_decode`.
+
+### Verification Results (`minimax_h3_fl2va_pruned_int8_convrot.safetensors`)
+
+Verified on `480x832x73f`, `8` steps, `euler`, with 2 forward-mode LoRAs (`20,083.17 MiB` DiT):
+
+- **VRAM arena**: Initialized at `21,187.00 MiB` on `ROCm0`; **0** arena allocation failures, **0** WDDM spillover warnings, and **0** errors.
+- **Dedicated VRAM**: Steady at `21,882.29 – 22,009.79 MiB / 22,156.93 MiB`.
+- **WDDM shared memory**: Stayed flat at `257.26 – 594.59 MiB` across all `17,604` snapshots.
+- **Timings**: `encode_prompt` `8.82 s`, `sample` `133.17 s` (`~16.65 s/step`), `vae_decode` `7.91 s`, `audio_vae_decode` `917.25 ms`, total `DGL execution` `152.61 s`.
