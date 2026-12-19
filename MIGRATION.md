@@ -1,4 +1,49 @@
-# Migration Guide: `diffusion-rs` 0.1.x -> 0.2.0
+# Migration Guide: `diffusion-rs`
+
+## `0.2.0` -> `0.3.0`
+
+`0.3.0` removes all remaining `diffusion_rs_sys` C FFI types from the public `diffusion_rs::api` surface.
+
+### Summary of Breaking Changes
+
+| 0.2.0 | 0.3.0 | Notes |
+| --- | --- | --- |
+| `WeightType` (`sd_type_t` re-export, `WeightType::SD_TYPE_*`) | Pure Rust `WeightType` (`wire_enum!`) | Variants match `preset::WeightType` (`F32`, `F16`, `Q4_0`, `Q2_K`, `IQ4_NL`, `BF16`, `MXFP4`, `F8_E4M3`, etc.). `SD_TYPE_COUNT` removed; adds `ALL`, `NAMES`, `as_wire_name`, `from_wire_name`, `Display`, `FromStr`, `Serialize`, `Deserialize`. |
+| `FileAccess` (`sd_dgl_file_access_t` re-export) | Pure Rust `FileAccess` (`#[repr(i32)]`, `#[non_exhaustive]`) | Variants: `Read`, `ReadModel`, `Write`. Unknown C values fail closed (`false`) in the callback trampoline. |
+| `LogLevel` (`sd_log_level_t` re-export) | Pure Rust `LogLevel` (`#[repr(i32)]`, `#[non_exhaustive]`, `PartialOrd`, `Ord`) | Variants: `Debug`, `Verbose`, `Info`, `Warn`, `Error`. Unknown C values map to `LogLevel::Info`. |
+| `ResultKind` (`sd_result_kind_t` re-export) | Pure Rust `ResultKind` (`#[repr(i32)]`, `#[non_exhaustive]`) | Variants: `Invalid`, `Image`, `Video`. |
+| `DiffusionError::Native { status: sys::sd_status_t, .. }` | `DiffusionError::Native { status: NativeStatus, .. }` | Pure Rust `#[non_exhaustive]` `NativeStatus` (`Ok`, `InvalidArgument`, `UnknownKey`, `TypeMismatch`, `OutOfRange`, `Unsupported`, `OutOfMemory`, `LoadFailed`, `GenerationFailed`, `Busy`, `Cancelled`, `Unknown(i32)`). Re-exported from `diffusion_rs::api`. |
+| `impl From<GenerationCancelMode> for sys::sd_cancel_mode_t` | Removed | Conversion is now internal to `src/api/native.rs`. |
+
+`weight_type_name`, `weight_type_names`, and `weight_type_from_name` retain their signatures and now delegate directly to the pure Rust `WeightType` methods.
+
+### Before & After
+
+**0.2.0**
+```rust
+use diffusion_rs::api::{DiffusionError, FileAccess, LogLevel, ModelConfigBuilder, ResultKind, WeightType};
+
+let model = ModelConfigBuilder::default()
+    .model("model.gguf")
+    .weight_type(WeightType::SD_TYPE_Q4_0)
+    .build()?;
+```
+
+**0.3.0**
+```rust
+use diffusion_rs::api::{
+    DiffusionError, FileAccess, LogLevel, ModelConfigBuilder, NativeStatus, ResultKind, WeightType,
+};
+
+let model = ModelConfigBuilder::default()
+    .model("model.gguf")
+    .weight_type(WeightType::Q4_0)
+    .build()?;
+```
+
+---
+
+## `0.1.x` -> `0.2.0`
 
 `diffusion-rs` `0.2.0` is a clean-break release aligned with `stable-diffusion.cpp`'s opaque key/value C API (`sd_opt_t`, `sd_tensor_t`, `sd_result_t`, `sd_upscaler_t`, and `sd_dgl_ctx_t`).
 

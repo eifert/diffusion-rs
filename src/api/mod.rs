@@ -24,7 +24,8 @@ pub use types::{
     EasyCacheParamsBuilder, Embedding, ExtProgress, FileAccess, GenerationCancelMode, HiresConfig,
     HiresConfigBuilder, HiresUpscaler, ImageOutput, InputImage, LoadingProgress, LogLevel,
     LoopConfig, LoopConfigBuilder, Lora,
-    LoraApplyMode, Prediction, PreviewMode, Progress, ProgressStageData, ResultKind, RngFunction,
+    LoraApplyMode, NativeStatus, Prediction, PreviewMode, Progress, ProgressStageData, ResultKind,
+    RngFunction,
     SampleMethod, SampleParams, SampleParamsBuilder, SamplingProgress, Scheduler,
     SpectrumCacheParams, SpectrumCacheParamsBuilder, TaylorSeerCacheParams,
     TaylorSeerCacheParamsBuilder, UCacheParams, UCacheParamsBuilder, VaeFormat, VaeTilingConfig,
@@ -35,7 +36,7 @@ pub use types::{
 pub use upscaler::Upscaler;
 
 use config::cstring;
-use native::{Tensor, status_error};
+use native::{Tensor, log_level_from_sys, status_error};
 
 type SdLogger = dyn Fn(LogLevel, &str) + Send + Sync + 'static;
 static SD_LOGGER: OnceLock<RwLock<Option<Arc<SdLogger>>>> = OnceLock::new();
@@ -63,7 +64,7 @@ unsafe extern "C" fn sd_log_callback(
             .to_string_lossy()
             .into_owned()
     };
-    let _ = catch_unwind(AssertUnwindSafe(|| logger(level, &msg)));
+    let _ = catch_unwind(AssertUnwindSafe(|| logger(log_level_from_sys(level), &msg)));
 }
 
 /// Install a process-global `stable-diffusion.cpp` logger callback.
@@ -279,6 +280,7 @@ pub fn decode_video(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
     use std::path::PathBuf;
 
     use super::*;
@@ -313,11 +315,24 @@ mod tests {
             assert_eq!(ControlType::from_wire_name(ct.as_wire_name()), Some(*ct));
         }
         assert_eq!(ControlType::from_wire_name("hed"), Some(ControlType::Canny));
+        for wt in WeightType::ALL {
+            assert_eq!(WeightType::from_wire_name(wt.as_wire_name()), Some(*wt));
+            let c_name = CString::new(wt.as_wire_name()).unwrap();
+            let raw = unsafe { sys::str_to_sd_type(c_name.as_ptr()) };
+            assert_ne!(
+                raw,
+                sys::sd_type_t::SD_TYPE_COUNT,
+                "unknown weight type wire name: {}",
+                wt.as_wire_name()
+            );
+            let round_trip_ptr = unsafe { sys::sd_type_name(raw) };
+            let round_trip = unsafe { CStr::from_ptr(round_trip_ptr) }.to_str().unwrap();
+            assert_eq!(round_trip, wt.as_wire_name());
+        }
         for name in weight_type_names() {
             let wt = weight_type_from_name(name).unwrap();
             assert_eq!(weight_type_name(wt), Some(name));
         }
-        assert_eq!(weight_type_name(WeightType::SD_TYPE_COUNT), None);
     }
 
     #[test]
@@ -326,7 +341,7 @@ mod tests {
             r#"{"model":"model.gguf","weight_type":"q4_0","attn_type":"auto,diffusion=sol","linear_type":"dit=i8","max_ram":"16","run_once":true}"#,
         )
         .unwrap();
-        assert_eq!(model.weight_type, Some(WeightType::SD_TYPE_Q4_0));
+        assert_eq!(model.weight_type, Some(WeightType::Q4_0));
         assert_eq!(model.attn_type.as_deref(), Some("auto,diffusion=sol"));
         assert_eq!(model.linear_type.as_deref(), Some("dit=i8"));
         assert_eq!(model.max_ram.as_deref(), Some("16"));
@@ -373,7 +388,7 @@ mod tests {
         let explicit_model = ModelConfigBuilder::default()
             .model("test.ckpt")
             .n_threads(4)
-            .weight_type(WeightType::SD_TYPE_Q4_0)
+            .weight_type(WeightType::Q4_0)
             .rng(RngFunction::Cuda)
             .sampler_rng_type(RngFunction::Cpu)
             .prediction(Prediction::Flow)

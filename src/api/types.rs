@@ -1,86 +1,76 @@
-use std::ffi::CStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use derive_builder::Builder;
-use diffusion_rs_sys as sys;
 use image::{ImageError, RgbImage};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use diffusion_rs_sys::sd_dgl_file_access_t as FileAccess;
-pub use diffusion_rs_sys::sd_log_level_t as LogLevel;
-pub use diffusion_rs_sys::sd_result_kind_t as ResultKind;
-pub use diffusion_rs_sys::sd_type_t as WeightType;
+/// File access kind passed to file-access policy callbacks.
+#[repr(i32)]
+#[non_exhaustive]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum FileAccess {
+    Read = 0,
+    ReadModel = 1,
+    Write = 2,
+}
 
-const WEIGHT_TYPES: [WeightType; 37] = [
-    WeightType::SD_TYPE_F32,
-    WeightType::SD_TYPE_F16,
-    WeightType::SD_TYPE_Q4_0,
-    WeightType::SD_TYPE_Q4_1,
-    WeightType::SD_TYPE_Q5_0,
-    WeightType::SD_TYPE_Q5_1,
-    WeightType::SD_TYPE_Q8_0,
-    WeightType::SD_TYPE_Q8_1,
-    WeightType::SD_TYPE_Q2_K,
-    WeightType::SD_TYPE_Q3_K,
-    WeightType::SD_TYPE_Q4_K,
-    WeightType::SD_TYPE_Q5_K,
-    WeightType::SD_TYPE_Q6_K,
-    WeightType::SD_TYPE_Q8_K,
-    WeightType::SD_TYPE_IQ2_XXS,
-    WeightType::SD_TYPE_IQ2_XS,
-    WeightType::SD_TYPE_IQ3_XXS,
-    WeightType::SD_TYPE_IQ1_S,
-    WeightType::SD_TYPE_IQ4_NL,
-    WeightType::SD_TYPE_IQ3_S,
-    WeightType::SD_TYPE_IQ2_S,
-    WeightType::SD_TYPE_IQ4_XS,
-    WeightType::SD_TYPE_I8,
-    WeightType::SD_TYPE_I16,
-    WeightType::SD_TYPE_I32,
-    WeightType::SD_TYPE_I64,
-    WeightType::SD_TYPE_F64,
-    WeightType::SD_TYPE_IQ1_M,
-    WeightType::SD_TYPE_BF16,
-    WeightType::SD_TYPE_TQ1_0,
-    WeightType::SD_TYPE_TQ2_0,
-    WeightType::SD_TYPE_MXFP4,
-    WeightType::SD_TYPE_NVFP4,
-    WeightType::SD_TYPE_Q1_0,
-    WeightType::SD_TYPE_Q2_0,
-    WeightType::SD_TYPE_F8_E4M3,
-    WeightType::SD_TYPE_F8_E5M2,
-];
+/// Log severity level emitted by `stable-diffusion.cpp`.
+#[repr(i32)]
+#[non_exhaustive]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Debug = 0,
+    Verbose = 1,
+    Info = 2,
+    Warn = 3,
+    Error = 4,
+}
+
+/// Kind of output expected from a generation or model probe.
+#[repr(i32)]
+#[non_exhaustive]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum ResultKind {
+    Invalid = 0,
+    Image = 1,
+    Video = 2,
+}
+
+/// Status code reported by `stable-diffusion.cpp` operations.
+#[non_exhaustive]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum NativeStatus {
+    Ok,
+    InvalidArgument,
+    UnknownKey,
+    TypeMismatch,
+    OutOfRange,
+    Unsupported,
+    OutOfMemory,
+    LoadFailed,
+    GenerationFailed,
+    Busy,
+    Cancelled,
+    /// Unrecognized status code returned by a newer `stable-diffusion.cpp` build.
+    Unknown(i32),
+}
 
 /// Return the `stable-diffusion.cpp` wire name for a weight type.
 pub fn weight_type_name(weight_type: WeightType) -> Option<&'static str> {
-    if weight_type == WeightType::SD_TYPE_COUNT {
-        return None;
-    }
-    let ptr = unsafe { sys::sd_type_name(weight_type) };
-    if ptr.is_null() {
-        None
-    } else {
-        unsafe { CStr::from_ptr(ptr) }.to_str().ok()
-    }
+    Some(weight_type.as_wire_name())
 }
 
 /// Return all weight type names exposed by `stable-diffusion.cpp`.
 pub fn weight_type_names() -> Vec<&'static str> {
-    WEIGHT_TYPES
-        .iter()
-        .filter_map(|wt| weight_type_name(*wt))
-        .collect()
+    WeightType::NAMES.to_vec()
 }
 
 /// Look up a weight type by its `stable-diffusion.cpp` name (case-insensitive).
 pub fn weight_type_from_name(name: &str) -> Option<WeightType> {
-    WEIGHT_TYPES
-        .iter()
-        .copied()
-        .find(|wt| weight_type_name(*wt).is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    WeightType::from_wire_name(name)
 }
 
 /// Serde helper for `Option<WeightType>` serialized as a `stable-diffusion.cpp` weight type name.
@@ -171,6 +161,50 @@ macro_rules! wire_enum {
             }
         }
     };
+}
+
+wire_enum! {
+    /// Model weight quantization type (`wtype`).
+    #[allow(non_camel_case_types)]
+    pub enum WeightType {
+        F32 => "f32",
+        F16 => "f16",
+        Q4_0 => "q4_0",
+        Q4_1 => "q4_1",
+        Q5_0 => "q5_0",
+        Q5_1 => "q5_1",
+        Q8_0 => "q8_0",
+        Q8_1 => "q8_1",
+        Q2_K => "q2_K",
+        Q3_K => "q3_K",
+        Q4_K => "q4_K",
+        Q5_K => "q5_K",
+        Q6_K => "q6_K",
+        Q8_K => "q8_K",
+        IQ2_XXS => "iq2_xxs",
+        IQ2_XS => "iq2_xs",
+        IQ3_XXS => "iq3_xxs",
+        IQ1_S => "iq1_s",
+        IQ4_NL => "iq4_nl",
+        IQ3_S => "iq3_s",
+        IQ2_S => "iq2_s",
+        IQ4_XS => "iq4_xs",
+        I8 => "i8",
+        I16 => "i16",
+        I32 => "i32",
+        I64 => "i64",
+        F64 => "f64",
+        IQ1_M => "iq1_m",
+        BF16 => "bf16",
+        TQ1_0 => "tq1_0",
+        TQ2_0 => "tq2_0",
+        MXFP4 => "mxfp4",
+        NVFP4 => "nvfp4",
+        Q1_0 => "q1_0",
+        Q2_0 => "q2_0",
+        F8_E4M3 => "f8_e4m3",
+        F8_E5M2 => "f8_e5m2",
+    }
 }
 
 wire_enum! {
@@ -737,19 +771,9 @@ pub struct DeviceMemory {
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum GenerationCancelMode {
-    All = sys::sd_cancel_mode_t::SD_CANCEL_ALL as i32,
-    NewLatents = sys::sd_cancel_mode_t::SD_CANCEL_NEW_LATENTS as i32,
-    Reset = sys::sd_cancel_mode_t::SD_CANCEL_RESET as i32,
-}
-
-impl From<GenerationCancelMode> for sys::sd_cancel_mode_t {
-    fn from(value: GenerationCancelMode) -> Self {
-        match value {
-            GenerationCancelMode::All => sys::sd_cancel_mode_t::SD_CANCEL_ALL,
-            GenerationCancelMode::NewLatents => sys::sd_cancel_mode_t::SD_CANCEL_NEW_LATENTS,
-            GenerationCancelMode::Reset => sys::sd_cancel_mode_t::SD_CANCEL_RESET,
-        }
-    }
+    All = 0,
+    NewLatents = 1,
+    Reset = 2,
 }
 
 /// Sampling-stage progress payload reported by `stable-diffusion.cpp`.
@@ -855,7 +879,7 @@ pub enum DiffusionError {
     Utf8(#[from] std::ffi::IntoStringError),
     #[error("stable-diffusion.cpp returned {status:?} while trying to {context}: {detail}")]
     Native {
-        status: sys::sd_status_t,
+        status: NativeStatus,
         context: String,
         detail: String,
     },

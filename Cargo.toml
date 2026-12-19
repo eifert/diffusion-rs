@@ -3,7 +3,7 @@ members = ["sys", "cli"]
 
 [workspace.package]
 authors = ["Flavio Bizzarri <fl.bizzarri@gmail.com>"]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/newfla/diffusion-rs"
@@ -23,7 +23,7 @@ documentation = "https://docs.rs/diffusion-rs"
 [dependencies]
 chrono.workspace = true
 derive_builder = "0.20.2"
-diffusion-rs-sys = { path = "sys", version = "0.2.0" }
+diffusion-rs-sys = { path = "sys", version = "0.3.0" }
 hf-hub = { version = "1.0", default-features = false, features = ["blocking", "rustls-tls"] }
 image = "0.25.10"
 little_exif = "0.6.21"

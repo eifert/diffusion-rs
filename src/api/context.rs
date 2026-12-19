@@ -15,7 +15,10 @@ use little_exif::exif_tag::ExifTag;
 use little_exif::metadata::Metadata;
 
 use super::config::{ImageConfig, ModelConfig, VideoConfig, cstring};
-use super::native::{SdResult, TensorView, status_error};
+use super::native::{
+    SdResult, TensorView, cancel_mode_to_sys, file_access_from_sys, result_kind_to_sys,
+    status_error,
+};
 use super::types::{
     DiffusionError, ExtProgress, FileAccess, GenerationCancelMode, ImageOutput, LoadingProgress,
     PreviewMode, Progress, ProgressStageData, ResultKind, SamplingProgress, VideoOutput,
@@ -58,7 +61,7 @@ impl GenerationCancelState {
             return false;
         }
         self.mode.store(mode as i32, Ordering::SeqCst);
-        unsafe { sys::sd_cancel_generation(ctx, mode.into()) };
+        unsafe { sys::sd_cancel_generation(ctx, cancel_mode_to_sys(mode)) };
         true
     }
 }
@@ -164,8 +167,13 @@ impl DiffusionContext {
         kind: ResultKind,
     ) -> Result<(), DiffusionError> {
         let opt = model.to_ctx_opt()?;
-        let status =
-            unsafe { sys::sd_ctx_set_model_options_for_generation(self.ptr, opt.raw(), kind) };
+        let status = unsafe {
+            sys::sd_ctx_set_model_options_for_generation(
+                self.ptr,
+                opt.raw(),
+                result_kind_to_sys(kind),
+            )
+        };
         if status == sys::sd_status_t::SD_STATUS_OK {
             Ok(())
         } else {
@@ -236,6 +244,9 @@ impl DiffusionContext {
             if userdata.is_null() || path.is_null() {
                 return false;
             }
+            let Some(access) = file_access_from_sys(access) else {
+                return false;
+            };
             let cb = unsafe { &mut *(userdata as *mut FileAccessBox) };
             let path_str = unsafe { CStr::from_ptr(path) }.to_string_lossy();
             catch_unwind(AssertUnwindSafe(|| cb(Path::new(path_str.as_ref()), access)))

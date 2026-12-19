@@ -14,6 +14,64 @@ use image::RgbImage;
 
 use super::AudioBuffer;
 use super::DiffusionError;
+use super::FileAccess;
+use super::GenerationCancelMode;
+use super::LogLevel;
+use super::NativeStatus;
+use super::ResultKind;
+
+pub(super) fn file_access_from_sys(access: sys::sd_dgl_file_access_t) -> Option<FileAccess> {
+    match access {
+        sys::sd_dgl_file_access_t::SD_DGL_FILE_READ => Some(FileAccess::Read),
+        sys::sd_dgl_file_access_t::SD_DGL_FILE_READ_MODEL => Some(FileAccess::ReadModel),
+        sys::sd_dgl_file_access_t::SD_DGL_FILE_WRITE => Some(FileAccess::Write),
+        _ => None,
+    }
+}
+
+pub(super) fn log_level_from_sys(level: sys::sd_log_level_t) -> LogLevel {
+    match level {
+        sys::sd_log_level_t::SD_LOG_DEBUG => LogLevel::Debug,
+        sys::sd_log_level_t::SD_LOG_VERBOSE => LogLevel::Verbose,
+        sys::sd_log_level_t::SD_LOG_INFO => LogLevel::Info,
+        sys::sd_log_level_t::SD_LOG_WARN => LogLevel::Warn,
+        sys::sd_log_level_t::SD_LOG_ERROR => LogLevel::Error,
+        _ => LogLevel::Info,
+    }
+}
+
+pub(super) fn result_kind_to_sys(kind: ResultKind) -> sys::sd_result_kind_t {
+    match kind {
+        ResultKind::Invalid => sys::sd_result_kind_t::SD_RESULT_INVALID,
+        ResultKind::Image => sys::sd_result_kind_t::SD_RESULT_IMAGE,
+        ResultKind::Video => sys::sd_result_kind_t::SD_RESULT_VIDEO,
+    }
+}
+
+pub(super) fn cancel_mode_to_sys(mode: GenerationCancelMode) -> sys::sd_cancel_mode_t {
+    match mode {
+        GenerationCancelMode::All => sys::sd_cancel_mode_t::SD_CANCEL_ALL,
+        GenerationCancelMode::NewLatents => sys::sd_cancel_mode_t::SD_CANCEL_NEW_LATENTS,
+        GenerationCancelMode::Reset => sys::sd_cancel_mode_t::SD_CANCEL_RESET,
+    }
+}
+
+pub(super) fn status_from_sys(status: sys::sd_status_t) -> NativeStatus {
+    match status {
+        sys::sd_status_t::SD_STATUS_OK => NativeStatus::Ok,
+        sys::sd_status_t::SD_STATUS_INVALID_ARGUMENT => NativeStatus::InvalidArgument,
+        sys::sd_status_t::SD_STATUS_UNKNOWN_KEY => NativeStatus::UnknownKey,
+        sys::sd_status_t::SD_STATUS_TYPE_MISMATCH => NativeStatus::TypeMismatch,
+        sys::sd_status_t::SD_STATUS_OUT_OF_RANGE => NativeStatus::OutOfRange,
+        sys::sd_status_t::SD_STATUS_UNSUPPORTED => NativeStatus::Unsupported,
+        sys::sd_status_t::SD_STATUS_OUT_OF_MEMORY => NativeStatus::OutOfMemory,
+        sys::sd_status_t::SD_STATUS_LOAD_FAILED => NativeStatus::LoadFailed,
+        sys::sd_status_t::SD_STATUS_GENERATION_FAILED => NativeStatus::GenerationFailed,
+        sys::sd_status_t::SD_STATUS_BUSY => NativeStatus::Busy,
+        sys::sd_status_t::SD_STATUS_CANCELLED => NativeStatus::Cancelled,
+        other => NativeStatus::Unknown(other as i32),
+    }
+}
 
 pub(super) fn last_error() -> String {
     unsafe {
@@ -32,7 +90,7 @@ pub(super) fn status_error(status: sys::sd_status_t, context: &str) -> Diffusion
         sys::sd_status_t::SD_STATUS_CANCELLED => DiffusionError::Cancelled,
         sys::sd_status_t::SD_STATUS_LOAD_FAILED => DiffusionError::ContextInit,
         other => DiffusionError::Native {
-            status: other,
+            status: status_from_sys(other),
             context: context.to_owned(),
             detail,
         },
@@ -57,7 +115,7 @@ impl Opt {
     fn from_raw(ptr: *mut sys::sd_opt_t, purpose: &str) -> Result<Self, DiffusionError> {
         if ptr.is_null() {
             Err(DiffusionError::Native {
-                status: sys::sd_status_t::SD_STATUS_OUT_OF_MEMORY,
+                status: NativeStatus::OutOfMemory,
                 context: format!("create {purpose} options"),
                 detail: last_error(),
             })
@@ -241,7 +299,7 @@ impl Tensor {
         };
         if ptr.is_null() {
             Err(DiffusionError::Native {
-                status: sys::sd_status_t::SD_STATUS_INVALID_ARGUMENT,
+                status: NativeStatus::InvalidArgument,
                 context: context.to_owned(),
                 detail: last_error(),
             })
@@ -275,7 +333,7 @@ impl Tensor {
     pub(super) fn from_frames(frames: &[RgbImage]) -> Result<Self, DiffusionError> {
         let Some(first) = frames.first() else {
             return Err(DiffusionError::Native {
-                status: sys::sd_status_t::SD_STATUS_INVALID_ARGUMENT,
+                status: NativeStatus::InvalidArgument,
                 context: "create video frame tensor".to_owned(),
                 detail: "at least one frame is required".to_owned(),
             });
@@ -285,7 +343,7 @@ impl Tensor {
         for frame in frames {
             if frame.dimensions() != (width, height) {
                 return Err(DiffusionError::Native {
-                    status: sys::sd_status_t::SD_STATUS_INVALID_ARGUMENT,
+                    status: NativeStatus::InvalidArgument,
                     context: "create video frame tensor".to_owned(),
                     detail: "all frames must share the same dimensions".to_owned(),
                 });
@@ -309,7 +367,7 @@ impl Tensor {
     pub(super) fn from_audio(samples: &[f32], channels: u32) -> Result<Self, DiffusionError> {
         if channels == 0 || !samples.len().is_multiple_of(channels as usize) {
             return Err(DiffusionError::Native {
-                status: sys::sd_status_t::SD_STATUS_INVALID_ARGUMENT,
+                status: NativeStatus::InvalidArgument,
                 context: "create audio tensor".to_owned(),
                 detail: "sample count must be divisible by the channel count".to_owned(),
             });
