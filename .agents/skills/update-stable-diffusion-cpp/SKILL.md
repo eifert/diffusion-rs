@@ -15,12 +15,20 @@ Follow this procedure when pulling up `sys/stable-diffusion.cpp` to the latest u
 
 ## 1. Pre-flight Inspection
 
-1. Check git status in the root repository, `sys/stable-diffusion.cpp`, and `sys/stable-diffusion.cpp/ggml` so no uncommitted work is lost (avoid `git submodule` commands on Windows since they spawn `sh.exe`, which can fail in sandboxes; use `git -C ... rev-parse` directly):
+1. Check git status, active branches, and remotes in the root repository, `sys/stable-diffusion.cpp`, and `sys/stable-diffusion.cpp/ggml` so no uncommitted work is lost (avoid `git submodule` commands on Windows since they spawn `sh.exe`, which can fail in sandboxes; use `git -C ... rev-parse` directly):
    ```powershell
    git status
+   git branch -vv
    git -C sys/stable-diffusion.cpp status
+   git -C sys/stable-diffusion.cpp branch -vv
+   git -C sys/stable-diffusion.cpp remote -v
    git -C sys/stable-diffusion.cpp/ggml status
+   git -C sys/stable-diffusion.cpp/ggml branch -vv
+   git -C sys/stable-diffusion.cpp/ggml remote -v
    ```
+   Confirm that:
+   - All three repositories are checked out on their `fork` branch (not detached `HEAD` or `master`).
+   - `origin` still points to upstream (`leejet/stable-diffusion.cpp` and `ggml-org/ggml`), while `eifert` points to the user's forks. (On a fresh `--recursive` clone from `eifert`, `.gitmodules` sets `origin` to `eifert/...`, so re-point `origin` to upstream and add `eifert` before fetching.)
 2. Record the current upstream tracking ref, pinned `ggml` commit, and local commits before fetching:
    ```powershell
    git -C sys/stable-diffusion.cpp rev-parse origin/master
@@ -39,7 +47,12 @@ Follow this procedure when pulling up `sys/stable-diffusion.cpp` to the latest u
    git -C sys/stable-diffusion.cpp fetch origin
    ```
    *(If running in a sandbox without network access, run `git fetch` outside the sandbox.)*
-2. Rebase all local commits in `sys/stable-diffusion.cpp` onto `origin/master` (never merge):
+2. Drop the isolated tip commit `chore(fork): point ggml submodule to eifert fork` (which updates `sys/stable-diffusion.cpp/.gitmodules` and the `ggml` gitlink) before rebasing so upstream `ggml` bumps do not cause gitlink conflicts mid-rebase (it will be re-created after rebasing `ggml`):
+   ```powershell
+   # Only if HEAD is `chore(fork): point ggml submodule to eifert fork`
+   git -C sys/stable-diffusion.cpp reset --hard HEAD~1
+   ```
+   Then rebase all remaining local commits in `sys/stable-diffusion.cpp` (`fork`) onto `origin/master` (never merge):
    ```powershell
    git -C sys/stable-diffusion.cpp rebase origin/master
    ```
@@ -50,9 +63,10 @@ Follow this procedure when pulling up `sys/stable-diffusion.cpp` to the latest u
    - **Check non-conflicting commits too**: Even if a local commit replays without conflicts, verify it was not semantically superseded or partially duplicated by upstream; drop or adapt it accordingly.
    - **Track dispositions**: Record for each original local commit whether it was **rebased** (kept as-is), **adapted** (what upstream covered, what additional local part was kept, and the adapted commit message), or **skipped** (what upstream change completely superseded it).
    - Continue until `git -C sys/stable-diffusion.cpp rebase` finishes cleanly.
-4. Confirm the rebased commit history sits cleanly on top of `origin/master`:
+4. Confirm the rebased commit history sits cleanly on top of `origin/master` and keep local `master` synced as a clean upstream mirror:
    ```powershell
    git -C sys/stable-diffusion.cpp log --oneline origin/master..HEAD
+   git -C sys/stable-diffusion.cpp branch -f master origin/master
    ```
 
 ### Rebase the Nested `ggml` Submodule (`sys/stable-diffusion.cpp/ggml`)
@@ -77,7 +91,11 @@ Follow this procedure when pulling up `sys/stable-diffusion.cpp` to the latest u
      ```powershell
      git -C sys/stable-diffusion.cpp/ggml log --oneline <new_ggml>..HEAD
      ```
-   - Do **not** commit the dirty `ggml` gitlink pointer into `sys/stable-diffusion.cpp`.
+   - After `sys/stable-diffusion.cpp/ggml` (`fork`) is at its final rebased commit (or kept at its existing `fork` HEAD if `<new_ggml> == <old_ggml>`), ensure `sys/stable-diffusion.cpp/.gitmodules` points `ggml` to `https://github.com/eifert/ggml.git` and re-create the isolated tip commit on `sys/stable-diffusion.cpp`'s `fork` branch:
+     ```powershell
+     git -C sys/stable-diffusion.cpp add .gitmodules ggml
+     git -C sys/stable-diffusion.cpp commit -m "chore(fork): point ggml submodule to eifert fork"
+     ```
 
 ## 3. Audit Upstream Interface, Option Keys, and Wire Enums
 
@@ -133,7 +151,7 @@ cargo test --lib --release --features hipblas
 Confirm that:
 - `diffusion-rs-sys` bindgen generation succeeds without warnings about falling back to bundled bindings.
 - CMake/Ninja builds `stable-diffusion.cpp` with hipBLAS cleanly.
-- Rust compilation, linking, and all non-ignored unit tests (`enum_wire_name_round_trips`, `all_option_keys_accepted_by_cpp`, `dgl_and_system_utilities_work`, `api::native::tests`) pass with zero errors.
+- Rust compilation, linking, and all non-ignored unit tests (`enum_wire_name_round_trips`, `all_option_keys_accepted_by_cpp`, `dgl_and_system_utilities_work`, `loop_config_and_circular_pad_work`, `api::native::tests`) pass with zero errors.
 
 ## 6. Propose Rust Bindings for New Features
 
@@ -153,3 +171,15 @@ End by summarizing:
 - Any Rust binding, enum, or option-key breakages fixed.
 - The `--release --features hipblas` build and `cargo test --lib` results.
 - The proposal for new public features, option keys, and enum variants, asking which ones the user wants implemented.
+
+### Fork Gitlink & Bottom-Up Push
+
+When committing the updated `sys/stable-diffusion.cpp` submodule pointer in `diffusion-rs` (`fork`), keep `.gitmodules` pointing `sys/stable-diffusion.cpp` to `https://github.com/eifert/stable-diffusion.cpp.git` in the isolated tip commit `chore(fork): point stable-diffusion.cpp submodule to eifert fork` (stage `.gitmodules` and `sys/stable-diffusion.cpp` together).
+
+When the user asks to push to GitHub, always push bottom-up with `--force-with-lease` so referenced submodule commits exist on GitHub before parents point to them:
+
+```powershell
+git -C sys/stable-diffusion.cpp/ggml push --force-with-lease eifert fork
+git -C sys/stable-diffusion.cpp push --force-with-lease eifert fork
+git push --force-with-lease eifert fork
+```
