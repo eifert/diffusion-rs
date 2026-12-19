@@ -413,6 +413,51 @@ pub struct VaeTilingConfig {
     pub extra_tiling_args: Option<String>,
 }
 
+/// Native seamless looping video configuration (MiniMax-H3).
+///
+/// Uses circular wrap-padding during every denoising step and during video/audio VAE decoding
+/// (no first/last-frame pinning or post-process crossfade).
+///
+/// `video_frames` uses the `17k + 5` latent grid (minimum `22`); the 5-frame wrapped tail is
+/// discarded on decode, so the output contains exactly `17k` seamless loop frames. Values where
+/// `k` is a multiple of 3 keep the 40-latent/s audio loop exact at 24 fps
+/// (`56`, `107`, `158`, `209`, `260`, `311` -> `51`, `102`, `153`, `204`, `255`, `306` frames).
+#[derive(Builder, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[builder(default, setter(into, strip_option))]
+pub struct LoopConfig {
+    /// Enable circular wrap-padding during sampling and VAE decoding.
+    ///
+    /// When `false`, the remaining fields are ignored and normal linear generation runs.
+    /// When `true`, requires a MiniMax-H3 model and `video_frames >= 22`.
+    pub enabled: bool,
+    /// Number of 17-frame clips (5 video latents each) of wrapped context added on **both**
+    /// sides of the loop during sampling and decoding (`1..=8`, default `1`).
+    ///
+    /// Each clip adds 34 effective frames (17 before + 17 after) to what the DiT processes,
+    /// increasing VRAM and sampling time (roughly +34% at 209 frames with `pad_clips = 1`).
+    /// MiniMax-H3's native max length is 362 frames (`311` + `pad_clips = 1` = `345` fits;
+    /// `362` + `pad_clips = 1` = `396` exceeds it). `1` is usually sufficient; try `2` only if
+    /// fast motion needs wider temporal context across the seam.
+    pub pad_clips: Option<i32>,
+    /// Number of rotated views evaluated per denoising step (`1..=2`, default `2`).
+    ///
+    /// - `2` (default, best for audio): evaluates the unrotated view (`shift = 0`) and a second
+    ///   half-loop-rotated view (`shift = clips / 2`). Video comes solely from view 1 (avoids
+    ///   opposing motion directions fighting), while audio is blended by circular distance from
+    ///   each view's wrap seam to prevent loud/garbled audio near the seam. Costs ~1.8–2× sampling
+    ///   time; ignored for single-clip (`22`-frame) videos.
+    /// - `1` (faster): evaluates one view per step. Best paired with `rotate = true` for drafts
+    ///   or silent loops.
+    pub views: Option<i32>,
+    /// Whether to shift the wrap seam by one 17-frame clip each sampling step (default `true`).
+    ///
+    /// Only takes effect when `views` is `1` (no effect when `views` is `2`). Rotating the seam
+    /// (`shift = (step - 1) % clips`) prevents any single frame from staying at the wrap boundary
+    /// for the entire run, reducing motion jumps at the loop point.
+    pub rotate: Option<bool>,
+}
+
 /// Sampling parameters (`sample.*`).
 ///
 /// Unset (`None`) fields are omitted so `stable-diffusion.cpp` applies its

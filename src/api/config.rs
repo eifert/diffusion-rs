@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::native::{Opt, Tensor};
 use super::types::{
     CacheConfig, ClipSkip, ConfigBuilderError, ControlType, DiffusionError, Embedding,
-    HiresConfig, InputImage, Lora, LoraApplyMode, Prediction, PreviewMode,
+    HiresConfig, InputImage, LoopConfig, Lora, LoraApplyMode, Prediction, PreviewMode,
     RngFunction, SampleMethod, SampleParams, Scheduler, VaeFormat, VaeTilingConfig, Video,
     WeightType, weight_type_name, weight_type_serde,
 };
@@ -695,6 +695,13 @@ pub struct VideoConfig {
     /// Circular RoPE/padding on y-axis.
     #[builder(default)]
     pub circular_y: Option<bool>,
+    /// Seamless looping video configuration (MiniMax-H3).
+    ///
+    /// See [`LoopConfig`] for details on `pad_clips`, `views`, and `rotate`.
+    /// When enabled, `video_frames` uses the `17k + 5` latent grid (min `22`) and decodes to
+    /// `17k` loop frames (the 5-frame wrapped tail is discarded).
+    #[builder(default)]
+    pub loop_video: Option<LoopConfig>,
     /// LoRAs applied during this generation.
     #[builder(default)]
     pub loras: Vec<Lora>,
@@ -734,6 +741,24 @@ impl VideoConfigBuilder {
             return Err(ConfigBuilderError::ValidationError(
                 "video_frames must be greater than 0".to_owned(),
             ));
+        }
+        if let Some(Some(loop_cfg)) = &self.loop_video
+            && loop_cfg.enabled
+        {
+            if let Some(pad_clips) = loop_cfg.pad_clips
+                && !(1..=8).contains(&pad_clips)
+            {
+                return Err(ConfigBuilderError::ValidationError(
+                    "loop_video.pad_clips must be between 1 and 8".to_owned(),
+                ));
+            }
+            if let Some(views) = loop_cfg.views
+                && !(1..=2).contains(&views)
+            {
+                return Err(ConfigBuilderError::ValidationError(
+                    "loop_video.views must be 1 or 2".to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -945,6 +970,29 @@ pub(super) fn apply_hires_config(opt: &Opt, hires: &Option<HiresConfig>) -> Resu
         && !sigmas.is_empty()
     {
         opt.set_floats("hires.sigmas", sigmas)?;
+    }
+    Ok(())
+}
+
+pub(super) fn apply_loop_config(
+    opt: &Opt,
+    loop_cfg: &Option<LoopConfig>,
+) -> Result<(), DiffusionError> {
+    let Some(loop_cfg) = loop_cfg else {
+        return Ok(());
+    };
+    if !loop_cfg.enabled {
+        return Ok(());
+    }
+    opt.set_bool("loop", true)?;
+    if let Some(pad_clips) = loop_cfg.pad_clips {
+        opt.set_int("loop_pad_clips", i64::from(pad_clips))?;
+    }
+    if let Some(views) = loop_cfg.views {
+        opt.set_int("loop_views", i64::from(views))?;
+    }
+    if let Some(rotate) = loop_cfg.rotate {
+        opt.set_bool("loop_rotate", rotate)?;
     }
     Ok(())
 }
@@ -1215,6 +1263,7 @@ impl VideoConfig {
         apply_cache_config(&opt, &self.cache)?;
         apply_hires_config(&opt, &self.hires)?;
         apply_tiling_config(&opt, &self.vae_tiling)?;
+        apply_loop_config(&opt, &self.loop_video)?;
         apply_loras(&opt, &self.loras)?;
 
         Ok(BuiltOpt {

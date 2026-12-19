@@ -22,7 +22,8 @@ pub use types::{
     AudioBuffer, CacheConfig, ClipSkip, ConfigBuilderError, ControlType, DbCacheParams,
     DbCacheParamsBuilder, DecodedVideo, DeviceInfo, DeviceMemory, DiffusionError, EasyCacheParams,
     EasyCacheParamsBuilder, Embedding, ExtProgress, FileAccess, GenerationCancelMode, HiresConfig,
-    HiresConfigBuilder, HiresUpscaler, ImageOutput, InputImage, LoadingProgress, LogLevel, Lora,
+    HiresConfigBuilder, HiresUpscaler, ImageOutput, InputImage, LoadingProgress, LogLevel,
+    LoopConfig, LoopConfigBuilder, Lora,
     LoraApplyMode, Prediction, PreviewMode, Progress, ProgressStageData, ResultKind, RngFunction,
     SampleMethod, SampleParams, SampleParamsBuilder, SamplingProgress, Scheduler,
     SpectrumCacheParams, SpectrumCacheParamsBuilder, TaylorSeerCacheParams,
@@ -484,5 +485,101 @@ mod tests {
 
         let meta = get_generation_metadata("").unwrap();
         assert!(!meta.is_empty());
+    }
+
+    #[test]
+    fn loop_config_and_circular_pad_work() {
+        let loop_cfg = LoopConfigBuilder::default()
+            .enabled(true)
+            .pad_clips(2)
+            .views(2)
+            .rotate(false)
+            .build()
+            .unwrap();
+        let json = serde_json::to_string(&loop_cfg).unwrap();
+        let decoded: LoopConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(loop_cfg, decoded);
+
+        let video = VideoConfigBuilder::default()
+            .prompt("looping jellyfish")
+            .video_frames(107)
+            .loop_video(loop_cfg)
+            .build()
+            .unwrap();
+        video.to_video_opt().unwrap();
+
+        assert!(
+            VideoConfigBuilder::default()
+                .prompt("bad")
+                .loop_video(LoopConfigBuilder::default().enabled(true).pad_clips(0).build().unwrap())
+                .build()
+                .is_err()
+        );
+        assert!(
+            VideoConfigBuilder::default()
+                .prompt("bad")
+                .loop_video(LoopConfigBuilder::default().enabled(true).pad_clips(9).build().unwrap())
+                .build()
+                .is_err()
+        );
+        assert!(
+            VideoConfigBuilder::default()
+                .prompt("bad")
+                .loop_video(LoopConfigBuilder::default().enabled(true).views(3).build().unwrap())
+                .build()
+                .is_err()
+        );
+
+        let script = std::fs::read_to_string(
+            "sys/stable-diffusion.cpp/dgl-templates/minimax_h3/minimax-h3-loop.dgl",
+        )
+        .unwrap();
+        dgl_check(&script, false).unwrap();
+
+        let mut ctx = DglContext::new().unwrap();
+        // pad < n
+        let res = ctx
+            .run(
+                r#"fn main() {
+                    x = tensor::vector([10, 20, 30], dtype = "i64")
+                    return tensor::to_list(tensor::pad(x, [1, 2], mode = "circular"))
+                }"#,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            res.root,
+            DglValue::List(vec![
+                DglValue::Int(30),
+                DglValue::Int(10),
+                DglValue::Int(20),
+                DglValue::Int(30),
+                DglValue::Int(10),
+                DglValue::Int(20),
+            ])
+        );
+        // pad > n (multiple wraps)
+        let res2 = ctx
+            .run(
+                r#"fn main() {
+                    x = tensor::vector([1, 2], dtype = "i64")
+                    return tensor::to_list(tensor::pad(x, [3, 3], mode = "circular"))
+                }"#,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            res2.root,
+            DglValue::List(vec![
+                DglValue::Int(2),
+                DglValue::Int(1),
+                DglValue::Int(2),
+                DglValue::Int(1),
+                DglValue::Int(2),
+                DglValue::Int(1),
+                DglValue::Int(2),
+                DglValue::Int(1),
+            ])
+        );
     }
 }
