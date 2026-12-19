@@ -424,6 +424,30 @@ impl Default for HiresConfig {
     }
 }
 
+impl HiresConfig {
+    /// Overlay populated `Option` fields from `other` onto `self`.
+    ///
+    /// Leaves `self.upscaler` untouched because `HiresUpscaler` is non-optional
+    /// and defaults to `Latent`; callers changing the upscaler should assign it
+    /// explicitly.
+    pub fn merge_options_from(&mut self, other: &Self) {
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if other.$field.is_some() {
+                    self.$field = other.$field.clone();
+                }
+            };
+        }
+        set_opt!(scale);
+        set_opt!(target_width);
+        set_opt!(target_height);
+        set_opt!(steps);
+        set_opt!(denoising_strength);
+        set_opt!(upscale_tile_size);
+        set_opt!(sigmas);
+    }
+}
+
 /// Spatial and temporal VAE tiling configuration (`vae_tiling.*`).
 #[derive(Builder, Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -445,6 +469,29 @@ pub struct VaeTilingConfig {
     pub rel_size_h: Option<f32>,
     /// Backend-specific extra tiling arguments.
     pub extra_tiling_args: Option<String>,
+}
+
+impl VaeTilingConfig {
+    /// Overlay populated fields from `other` onto `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.enabled {
+            self.enabled = true;
+        }
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if other.$field.is_some() {
+                    self.$field = other.$field.clone();
+                }
+            };
+        }
+        set_opt!(temporal_tiling);
+        set_opt!(tile_size_w);
+        set_opt!(tile_size_h);
+        set_opt!(target_overlap);
+        set_opt!(rel_size_w);
+        set_opt!(rel_size_h);
+        set_opt!(extra_tiling_args);
+    }
 }
 
 /// Native seamless looping video configuration (MiniMax-H3).
@@ -492,6 +539,30 @@ pub struct LoopConfig {
     pub rotate: Option<bool>,
 }
 
+impl LoopConfig {
+    /// Validate loop video configuration fields.
+    pub fn validate(&self) -> Result<(), ConfigBuilderError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if let Some(pad_clips) = self.pad_clips
+            && !(1..=8).contains(&pad_clips)
+        {
+            return Err(ConfigBuilderError::ValidationError(
+                "loop_video.pad_clips must be between 1 and 8".to_owned(),
+            ));
+        }
+        if let Some(views) = self.views
+            && !(1..=2).contains(&views)
+        {
+            return Err(ConfigBuilderError::ValidationError(
+                "loop_video.views must be 1 or 2".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Sampling parameters (`sample.*`).
 ///
 /// Unset (`None`) fields are omitted so `stable-diffusion.cpp` applies its
@@ -524,6 +595,53 @@ pub struct SampleParams {
     pub flow_shift: Option<f32>,
     /// Extra sampling arguments (`sample.args`).
     pub extra_args: Option<String>,
+}
+
+impl SampleParams {
+    /// Returns `true` when no sampling field is populated.
+    pub fn is_empty(&self) -> bool {
+        self.method.is_none()
+            && self.steps.is_none()
+            && self.eta.is_none()
+            && self.scheduler.is_none()
+            && self.sigmas.is_none()
+            && self.cfg_scale.is_none()
+            && self.img_cfg_scale.is_none()
+            && self.guidance.is_none()
+            && self.flow_shift.is_none()
+            && self.extra_args.is_none()
+    }
+
+    /// Overlay populated (`Some`) fields from `other` onto `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if other.$field.is_some() {
+                    self.$field = other.$field.clone();
+                }
+            };
+        }
+        set_opt!(method);
+        set_opt!(steps);
+        set_opt!(eta);
+        set_opt!(scheduler);
+        set_opt!(sigmas);
+        set_opt!(cfg_scale);
+        set_opt!(img_cfg_scale);
+        set_opt!(guidance);
+        set_opt!(flow_shift);
+        set_opt!(extra_args);
+    }
+
+    /// Validate sampling parameter constraints.
+    pub fn validate(&self) -> Result<(), ConfigBuilderError> {
+        if self.steps.is_some_and(|steps| steps <= 0) {
+            return Err(ConfigBuilderError::ValidationError(
+                "sample.steps must be greater than 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl SampleParamsBuilder {

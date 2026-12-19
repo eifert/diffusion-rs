@@ -14,6 +14,7 @@
 | `ResultKind` (`sd_result_kind_t` re-export) | Pure Rust `ResultKind` (`#[repr(i32)]`, `#[non_exhaustive]`) | Variants: `Invalid`, `Image`, `Video`. |
 | `DiffusionError::Native { status: sys::sd_status_t, .. }` | `DiffusionError::Native { status: NativeStatus, .. }` | Pure Rust `#[non_exhaustive]` `NativeStatus` (`Ok`, `InvalidArgument`, `UnknownKey`, `TypeMismatch`, `OutOfRange`, `Unsupported`, `OutOfMemory`, `LoadFailed`, `GenerationFailed`, `Busy`, `Cancelled`, `Unknown(i32)`). Re-exported from `diffusion_rs::api`. |
 | `impl From<GenerationCancelMode> for sys::sd_cancel_mode_t` | Removed | Conversion is now internal to `src/api/native.rs`. |
+| `ImageConfig::preview_interval: i32` / `VideoConfig::preview_interval: i32` | `Option<i32>` | `None` defers to `stable-diffusion.cpp`'s default (`0`: first pass's final step); prevents partial patches from clobbering `preview_interval`. |
 
 `weight_type_name`, `weight_type_names`, and `weight_type_from_name` retain their signatures and now delegate directly to the pure Rust `WeightType` methods.
 

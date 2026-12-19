@@ -13,8 +13,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use diffusion_rs_sys as sys;
 
 pub use config::{
-    ImageConfig, ImageConfigBuilder, ModelConfig, ModelConfigBuilder, UpscalerConfig,
-    UpscalerConfigBuilder, VideoConfig, VideoConfigBuilder,
+    ImageConfig, ImageConfigBuilder, ImageMedia, ModelConfig, ModelConfigBuilder, UpscalerConfig,
+    UpscalerConfigBuilder, VideoConfig, VideoConfigBuilder, VideoMedia,
 };
 pub use context::{DiffusionContext, GenerationCancelHandle, gen_img, save_images};
 pub use dgl::{DglContext, DglInput, DglResult, DglValue, dgl_builtin_catalog, dgl_check, dgl_check_inputs};

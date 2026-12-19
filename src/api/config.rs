@@ -225,6 +225,75 @@ impl ModelConfigBuilder {
 }
 
 impl ModelConfig {
+    /// Overlay populated (`Some`) fields from `other` onto `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if other.$field.is_some() {
+                    self.$field = other.$field.clone();
+                }
+            };
+        }
+        set_opt!(model);
+        set_opt!(diffusion_model);
+        set_opt!(high_noise_diffusion_model);
+        set_opt!(uncond_diffusion_model);
+        set_opt!(clip_l);
+        set_opt!(clip_g);
+        set_opt!(clip_vision);
+        set_opt!(t5xxl);
+        set_opt!(llm);
+        set_opt!(llm_vision);
+        set_opt!(vae);
+        set_opt!(audio_vae);
+        set_opt!(audio_encoder);
+        set_opt!(taesd);
+        set_opt!(control_net);
+        set_opt!(embeddings_connectors);
+        if !other.embeddings.is_empty() {
+            self.embeddings = other.embeddings.clone();
+        }
+        if let Some(n_threads) = other.n_threads {
+            self.n_threads = if n_threads > 0 { Some(n_threads) } else { None };
+        }
+        set_opt!(weight_type);
+        set_opt!(tensor_type_rules);
+        set_opt!(rng);
+        set_opt!(sampler_rng_type);
+        set_opt!(prediction);
+        set_opt!(lora_apply_mode);
+        set_opt!(vae_format);
+        set_opt!(enable_mmap);
+        set_opt!(eager_load);
+        set_opt!(run_once);
+        set_opt!(disable_prefetch);
+        set_opt!(disable_segmented_compute);
+        set_opt!(batched_cfg);
+        set_opt!(conditioning_cache_size);
+        set_opt!(flash_attn);
+        set_opt!(flash_attn_mode);
+        set_opt!(diffusion_flash_attn);
+        set_opt!(sage_attn);
+        set_opt!(attn_type);
+        set_opt!(attn_scale);
+        set_opt!(linear_type);
+        set_opt!(linear_scale);
+        set_opt!(diffusion_conv_direct);
+        set_opt!(vae_conv_direct);
+        set_opt!(conv_direct_mode);
+        set_opt!(force_sdxl_vae_conv_scale);
+        set_opt!(tae_preview_only);
+        set_opt!(max_vram);
+        set_opt!(max_ram);
+        set_opt!(backend);
+        set_opt!(params_backend);
+        set_opt!(split_mode);
+        set_opt!(auto_fit);
+        set_opt!(rpc_servers);
+        set_opt!(model_args);
+        set_opt!(tokenizer);
+    }
+
     /// Layer populated (`Some`) fields onto an existing [`ModelConfigBuilder`].
     pub fn apply_to(&self, b: &mut ModelConfigBuilder) {
         macro_rules! set_opt {
@@ -544,9 +613,11 @@ pub struct ImageConfig {
     /// Preview noisy inputs.
     #[builder(default)]
     pub preview_noisy: bool,
-    /// Preview step interval (default `1`).
-    #[builder(default = "1")]
-    pub preview_interval: i32,
+    /// Preview step interval (`None` uses `stable-diffusion.cpp`'s default `0`: first pass's final step).
+    ///
+    /// Positive `N` previews every `N`th logical step; negative `-N` previews logical step `N`.
+    #[builder(default)]
+    pub preview_interval: Option<i32>,
     /// Built-in console progress bar (`None` disables when a Rust progress callback is attached).
     #[builder(default)]
     pub console_progress: Option<bool>,
@@ -554,6 +625,9 @@ pub struct ImageConfig {
 
 impl ImageConfigBuilder {
     fn validate(&self) -> Result<(), ConfigBuilderError> {
+        if let Some(sample) = &self.sample {
+            sample.validate()?;
+        }
         let Some(output) = self.output.as_ref().and_then(Option::as_ref) else {
             return Ok(());
         };
@@ -727,9 +801,11 @@ pub struct VideoConfig {
     /// Preview noisy inputs.
     #[builder(default)]
     pub preview_noisy: bool,
-    /// Preview step interval (default `1`).
-    #[builder(default = "1")]
-    pub preview_interval: i32,
+    /// Preview step interval (`None` uses `stable-diffusion.cpp`'s default `0`: first pass's final step).
+    ///
+    /// Positive `N` previews every `N`th logical step; negative `-N` previews logical step `N`.
+    #[builder(default)]
+    pub preview_interval: Option<i32>,
     /// Built-in console progress bar.
     #[builder(default)]
     pub console_progress: Option<bool>,
@@ -737,28 +813,16 @@ pub struct VideoConfig {
 
 impl VideoConfigBuilder {
     fn validate(&self) -> Result<(), ConfigBuilderError> {
+        if let Some(sample) = &self.sample {
+            sample.validate()?;
+        }
         if self.video_frames.flatten().is_some_and(|frames| frames <= 0) {
             return Err(ConfigBuilderError::ValidationError(
                 "video_frames must be greater than 0".to_owned(),
             ));
         }
-        if let Some(Some(loop_cfg)) = &self.loop_video
-            && loop_cfg.enabled
-        {
-            if let Some(pad_clips) = loop_cfg.pad_clips
-                && !(1..=8).contains(&pad_clips)
-            {
-                return Err(ConfigBuilderError::ValidationError(
-                    "loop_video.pad_clips must be between 1 and 8".to_owned(),
-                ));
-            }
-            if let Some(views) = loop_cfg.views
-                && !(1..=2).contains(&views)
-            {
-                return Err(ConfigBuilderError::ValidationError(
-                    "loop_video.views must be 1 or 2".to_owned(),
-                ));
-            }
+        if let Some(Some(loop_cfg)) = &self.loop_video {
+            loop_cfg.validate()?;
         }
         Ok(())
     }
@@ -1056,7 +1120,181 @@ pub(super) struct BuiltOpt {
     _tensors: Vec<Tensor>,
 }
 
+/// In-memory or file-backed media fields separated from [`ImageConfig`].
+///
+/// Useful when serializing/merging pure-data config overrides (because
+/// [`InputImage::Image`] is skipped by serde).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImageMedia {
+    pub init_image: Option<InputImage>,
+    pub mask_image: Option<InputImage>,
+    pub control_image: Option<InputImage>,
+    pub ref_images: Vec<InputImage>,
+}
+
+/// In-memory or file-backed media fields separated from [`VideoConfig`].
+///
+/// Useful when serializing/merging pure-data config overrides (because
+/// [`InputImage::Image`], `ref_videos`, and `ref_audios` are skipped by serde).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoMedia {
+    pub init_image: Option<InputImage>,
+    pub end_image: Option<InputImage>,
+    pub ref_images: Vec<InputImage>,
+    pub ref_videos: Vec<Video>,
+    pub ref_audios: Vec<super::types::AudioBuffer>,
+    pub control_frames: Vec<InputImage>,
+}
+
 impl ImageConfig {
+    /// Remove all media fields from `self` and return them as an [`ImageMedia`] sidecar.
+    pub fn take_media(&mut self) -> ImageMedia {
+        ImageMedia {
+            init_image: self.init_image.take(),
+            mask_image: self.mask_image.take(),
+            control_image: self.control_image.take(),
+            ref_images: std::mem::take(&mut self.ref_images),
+        }
+    }
+
+    /// Re-attach an [`ImageMedia`] sidecar onto `self`.
+    ///
+    /// `Option` fields overwrite only when `Some`; `ref_images` are extended.
+    pub fn apply_media(&mut self, media: ImageMedia) {
+        if media.init_image.is_some() {
+            self.init_image = media.init_image;
+        }
+        if media.mask_image.is_some() {
+            self.mask_image = media.mask_image;
+        }
+        if media.control_image.is_some() {
+            self.control_image = media.control_image;
+        }
+        if !media.ref_images.is_empty() {
+            self.ref_images.extend(media.ref_images);
+        }
+    }
+
+    /// Layer populated fields from `self` onto an existing [`ImageConfigBuilder`].
+    pub fn apply_to(&self, b: &mut ImageConfigBuilder) {
+        if !self.prompt.is_empty() {
+            b.prompt(self.prompt.clone());
+        }
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if let Some(v) = &self.$field {
+                    b.$field(v.clone());
+                }
+            };
+        }
+        set_opt!(negative_prompt);
+        set_opt!(init_image);
+        set_opt!(mask_image);
+        set_opt!(control_image);
+        set_opt!(control_type);
+        set_opt!(control_strength);
+        if !self.ref_images.is_empty() {
+            b.ref_images(self.ref_images.clone());
+        }
+        set_opt!(width);
+        set_opt!(height);
+        set_opt!(strength);
+        set_opt!(seed);
+        set_opt!(batch_count);
+        set_opt!(qwen_image_layers);
+        if self.clip_skip != ClipSkip::Unspecified {
+            b.clip_skip(self.clip_skip);
+        }
+        set_opt!(circular_x);
+        set_opt!(circular_y);
+        if !self.loras.is_empty() {
+            b.loras(self.loras.clone());
+        }
+        if !self.sample.is_empty() {
+            let mut sample = b.sample.clone().unwrap_or_default();
+            sample.merge_from(&self.sample);
+            b.sample(sample);
+        }
+        set_opt!(cache);
+        set_opt!(hires);
+        set_opt!(vae_tiling);
+        set_opt!(output);
+        set_opt!(preview_output);
+        set_opt!(preview_mode);
+        set_opt!(preview_denoised);
+        if self.preview_noisy {
+            b.preview_noisy(true);
+        }
+        set_opt!(preview_interval);
+        set_opt!(console_progress);
+    }
+
+    /// Overlay populated fields from `other` onto `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        if !other.prompt.is_empty() {
+            self.prompt = other.prompt.clone();
+        }
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if other.$field.is_some() {
+                    self.$field = other.$field.clone();
+                }
+            };
+        }
+        set_opt!(negative_prompt);
+        set_opt!(init_image);
+        set_opt!(mask_image);
+        set_opt!(control_image);
+        set_opt!(control_type);
+        set_opt!(control_strength);
+        if !other.ref_images.is_empty() {
+            self.ref_images = other.ref_images.clone();
+        }
+        set_opt!(width);
+        set_opt!(height);
+        set_opt!(strength);
+        set_opt!(seed);
+        set_opt!(batch_count);
+        set_opt!(qwen_image_layers);
+        if other.clip_skip != ClipSkip::Unspecified {
+            self.clip_skip = other.clip_skip;
+        }
+        set_opt!(circular_x);
+        set_opt!(circular_y);
+        if !other.loras.is_empty() {
+            self.loras = other.loras.clone();
+        }
+        self.sample.merge_from(&other.sample);
+        set_opt!(cache);
+        set_opt!(hires);
+        set_opt!(vae_tiling);
+        set_opt!(output);
+        set_opt!(preview_output);
+        set_opt!(preview_mode);
+        set_opt!(preview_denoised);
+        if other.preview_noisy {
+            self.preview_noisy = true;
+        }
+        set_opt!(preview_interval);
+        set_opt!(console_progress);
+    }
+
+    /// Validate image generation config constraints.
+    pub fn validate(&self) -> Result<(), ConfigBuilderError> {
+        self.sample.validate()?;
+        if let Some(output) = &self.output {
+            let multiple = self.batch_count.is_some_and(|v| v > 1);
+            if output.is_dir() != multiple {
+                return Err(ConfigBuilderError::ValidationError(if multiple {
+                    "output must be an existing directory when batch_count > 1".to_owned()
+                } else {
+                    "output must be a file path when batch_count is 1".to_owned()
+                }));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn to_image_opt(&self) -> Result<BuiltOpt, DiffusionError> {
         let opt = Opt::image()?;
         let mut tensors = Vec::new();
@@ -1145,6 +1383,176 @@ impl ImageConfig {
 }
 
 impl VideoConfig {
+    /// Remove all media fields from `self` and return them as a [`VideoMedia`] sidecar.
+    pub fn take_media(&mut self) -> VideoMedia {
+        VideoMedia {
+            init_image: self.init_image.take(),
+            end_image: self.end_image.take(),
+            ref_images: std::mem::take(&mut self.ref_images),
+            ref_videos: std::mem::take(&mut self.ref_videos),
+            ref_audios: std::mem::take(&mut self.ref_audios),
+            control_frames: std::mem::take(&mut self.control_frames),
+        }
+    }
+
+    /// Re-attach a [`VideoMedia`] sidecar onto `self`.
+    ///
+    /// `Option` fields overwrite only when `Some`; list fields are extended.
+    pub fn apply_media(&mut self, media: VideoMedia) {
+        if media.init_image.is_some() {
+            self.init_image = media.init_image;
+        }
+        if media.end_image.is_some() {
+            self.end_image = media.end_image;
+        }
+        if !media.ref_images.is_empty() {
+            self.ref_images.extend(media.ref_images);
+        }
+        if !media.ref_videos.is_empty() {
+            self.ref_videos.extend(media.ref_videos);
+        }
+        if !media.ref_audios.is_empty() {
+            self.ref_audios.extend(media.ref_audios);
+        }
+        if !media.control_frames.is_empty() {
+            self.control_frames.extend(media.control_frames);
+        }
+    }
+
+    /// Layer populated fields from `self` onto an existing [`VideoConfigBuilder`].
+    pub fn apply_to(&self, b: &mut VideoConfigBuilder) {
+        if !self.prompt.is_empty() {
+            b.prompt(self.prompt.clone());
+        }
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if let Some(v) = &self.$field {
+                    b.$field(v.clone());
+                }
+            };
+        }
+        set_opt!(negative_prompt);
+        set_opt!(init_image);
+        set_opt!(end_image);
+        if !self.ref_images.is_empty() {
+            b.ref_images(self.ref_images.clone());
+        }
+        if !self.ref_videos.is_empty() {
+            b.ref_videos(self.ref_videos.clone());
+        }
+        if !self.ref_audios.is_empty() {
+            b.ref_audios(self.ref_audios.clone());
+        }
+        if !self.control_frames.is_empty() {
+            b.control_frames(self.control_frames.clone());
+        }
+        set_opt!(width);
+        set_opt!(height);
+        set_opt!(strength);
+        set_opt!(seed);
+        set_opt!(video_frames);
+        set_opt!(fps);
+        if self.clip_skip != ClipSkip::Unspecified {
+            b.clip_skip(self.clip_skip);
+        }
+        set_opt!(moe_boundary);
+        set_opt!(high_noise_steps);
+        set_opt!(vace_strength);
+        set_opt!(circular_x);
+        set_opt!(circular_y);
+        set_opt!(loop_video);
+        if !self.loras.is_empty() {
+            b.loras(self.loras.clone());
+        }
+        if !self.sample.is_empty() {
+            let mut sample = b.sample.clone().unwrap_or_default();
+            sample.merge_from(&self.sample);
+            b.sample(sample);
+        }
+        set_opt!(cache);
+        set_opt!(hires);
+        set_opt!(vae_tiling);
+        set_opt!(preview_mode);
+        set_opt!(preview_denoised);
+        if self.preview_noisy {
+            b.preview_noisy(true);
+        }
+        set_opt!(preview_interval);
+        set_opt!(console_progress);
+    }
+
+    /// Overlay populated fields from `other` onto `self`.
+    pub fn merge_from(&mut self, other: &Self) {
+        if !other.prompt.is_empty() {
+            self.prompt = other.prompt.clone();
+        }
+        macro_rules! set_opt {
+            ($field:ident) => {
+                if other.$field.is_some() {
+                    self.$field = other.$field.clone();
+                }
+            };
+        }
+        set_opt!(negative_prompt);
+        set_opt!(init_image);
+        set_opt!(end_image);
+        if !other.ref_images.is_empty() {
+            self.ref_images = other.ref_images.clone();
+        }
+        if !other.ref_videos.is_empty() {
+            self.ref_videos = other.ref_videos.clone();
+        }
+        if !other.ref_audios.is_empty() {
+            self.ref_audios = other.ref_audios.clone();
+        }
+        if !other.control_frames.is_empty() {
+            self.control_frames = other.control_frames.clone();
+        }
+        set_opt!(width);
+        set_opt!(height);
+        set_opt!(strength);
+        set_opt!(seed);
+        set_opt!(video_frames);
+        set_opt!(fps);
+        if other.clip_skip != ClipSkip::Unspecified {
+            self.clip_skip = other.clip_skip;
+        }
+        set_opt!(moe_boundary);
+        set_opt!(high_noise_steps);
+        set_opt!(vace_strength);
+        set_opt!(circular_x);
+        set_opt!(circular_y);
+        set_opt!(loop_video);
+        if !other.loras.is_empty() {
+            self.loras = other.loras.clone();
+        }
+        self.sample.merge_from(&other.sample);
+        set_opt!(cache);
+        set_opt!(hires);
+        set_opt!(vae_tiling);
+        set_opt!(preview_mode);
+        set_opt!(preview_denoised);
+        if other.preview_noisy {
+            self.preview_noisy = true;
+        }
+        set_opt!(preview_interval);
+        set_opt!(console_progress);
+    }
+
+    /// Validate video generation config constraints.
+    pub fn validate(&self) -> Result<(), ConfigBuilderError> {
+        if self.video_frames.is_some_and(|frames| frames <= 0) {
+            return Err(ConfigBuilderError::ValidationError(
+                "video_frames must be greater than 0".to_owned(),
+            ));
+        }
+        self.sample.validate()?;
+        if let Some(loop_cfg) = &self.loop_video {
+            loop_cfg.validate()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn to_video_opt(&self) -> Result<BuiltOpt, DiffusionError> {
         let opt = Opt::video()?;
         let mut tensors = Vec::new();
@@ -1270,5 +1678,216 @@ impl VideoConfig {
             opt,
             _tensors: tensors,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    #[test]
+    fn sample_params_merge_and_validate() {
+        let mut base = SampleParams {
+            steps: Some(20),
+            cfg_scale: Some(7.0),
+            ..Default::default()
+        };
+        assert!(!base.is_empty());
+        assert!(base.validate().is_ok());
+
+        let patch = SampleParams {
+            cfg_scale: Some(5.5),
+            flow_shift: Some(3.0),
+            ..Default::default()
+        };
+        base.merge_from(&patch);
+        assert_eq!(base.steps, Some(20));
+        assert_eq!(base.cfg_scale, Some(5.5));
+        assert_eq!(base.flow_shift, Some(3.0));
+
+        let invalid = SampleParams {
+            steps: Some(0),
+            ..Default::default()
+        };
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn image_config_apply_to_merge_and_media_sidecar() {
+        let img = RgbImage::from_pixel(2, 2, Rgb([1, 2, 3]));
+        let mut cfg = ImageConfig {
+            prompt: "hello".to_owned(),
+            width: Some(512),
+            height: Some(512),
+            init_image: Some(InputImage::Image(img.clone())),
+            ref_images: vec![InputImage::Image(img.clone())],
+            sample: SampleParams {
+                steps: Some(12),
+                ..Default::default()
+            },
+            preview_interval: Some(4),
+            ..Default::default()
+        };
+
+        let media = cfg.take_media();
+        assert!(cfg.init_image.is_none());
+        assert!(cfg.ref_images.is_empty());
+
+        let mut builder = ImageConfigBuilder::default();
+        builder.cfg_scale(4.5).steps(8);
+        cfg.apply_to(&mut builder);
+        let mut built = builder.build().expect("should build");
+        assert_eq!(built.prompt, "hello");
+        assert_eq!(built.sample.steps, Some(12));
+        assert_eq!(built.sample.cfg_scale, Some(4.5));
+        assert_eq!(built.preview_interval, Some(4));
+
+        // Unset preview_interval in a default patch must not clobber Some(4).
+        let patch = ImageConfig::default();
+        built.merge_from(&patch);
+        assert_eq!(built.preview_interval, Some(4));
+
+        // Explicit Some(0) must override.
+        let explicit_zero = ImageConfig {
+            preview_interval: Some(0),
+            ..Default::default()
+        };
+        built.merge_from(&explicit_zero);
+        assert_eq!(built.preview_interval, Some(0));
+
+        assert!(
+            ImageConfigBuilder::default()
+                .prompt("bad")
+                .sample(SampleParams {
+                    steps: Some(0),
+                    ..Default::default()
+                })
+                .build()
+                .is_err()
+        );
+
+        built.apply_media(media);
+        assert_eq!(built.init_image, Some(InputImage::Image(img.clone())));
+        assert_eq!(built.ref_images, vec![InputImage::Image(img)]);
+        assert!(built.validate().is_ok());
+    }
+
+    #[test]
+    fn video_config_validate_and_media_sidecar() {
+        let frame = RgbImage::from_pixel(2, 2, Rgb([9, 8, 7]));
+        let audio = super::super::types::AudioBuffer {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.25],
+        };
+        let mut cfg = VideoConfig {
+            prompt: "clip".to_owned(),
+            video_frames: Some(17),
+            end_image: Some(InputImage::Image(frame.clone())),
+            ref_videos: vec![Video {
+                frames: vec![InputImage::Image(frame.clone())],
+                fps: 24,
+                audio: None,
+            }],
+            ref_audios: vec![audio.clone()],
+            loop_video: Some(LoopConfig {
+                enabled: true,
+                pad_clips: Some(1),
+                views: Some(2),
+                rotate: Some(true),
+            }),
+            preview_interval: Some(2),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_ok());
+
+        let patch = VideoConfig::default();
+        cfg.merge_from(&patch);
+        assert_eq!(cfg.preview_interval, Some(2));
+
+        assert!(
+            VideoConfigBuilder::default()
+                .prompt("bad")
+                .sample(SampleParams {
+                    steps: Some(0),
+                    ..Default::default()
+                })
+                .build()
+                .is_err()
+        );
+
+        let media = cfg.take_media();
+        assert!(cfg.end_image.is_none());
+        assert!(cfg.ref_videos.is_empty());
+        assert!(cfg.ref_audios.is_empty());
+
+        cfg.apply_media(media);
+        assert_eq!(cfg.end_image, Some(InputImage::Image(frame)));
+        assert_eq!(cfg.ref_videos.len(), 1);
+        assert_eq!(cfg.ref_audios, vec![audio]);
+
+        cfg.loop_video = Some(LoopConfig {
+            enabled: true,
+            pad_clips: Some(9),
+            views: None,
+            rotate: None,
+        });
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn model_config_merge_from_layers_fields() {
+        let mut base = ModelConfig {
+            enable_mmap: Some(true),
+            n_threads: Some(8),
+            ..Default::default()
+        };
+        let patch = ModelConfig {
+            enable_mmap: Some(false),
+            flash_attn: Some(true),
+            ..Default::default()
+        };
+        base.merge_from(&patch);
+        assert_eq!(base.enable_mmap, Some(false));
+        assert_eq!(base.n_threads, Some(8));
+        assert_eq!(base.flash_attn, Some(true));
+    }
+
+    #[test]
+    fn hires_and_vae_tiling_merge_helpers() {
+        use super::super::types::HiresUpscaler;
+        let mut hires = HiresConfig {
+            upscaler: HiresUpscaler::Lanczos,
+            scale: Some(2.0),
+            steps: Some(10),
+            ..Default::default()
+        };
+        let hires_patch = HiresConfig {
+            upscaler: HiresUpscaler::Nearest,
+            steps: Some(15),
+            denoising_strength: Some(0.5),
+            ..Default::default()
+        };
+        hires.merge_options_from(&hires_patch);
+        assert_eq!(hires.upscaler, HiresUpscaler::Lanczos);
+        assert_eq!(hires.scale, Some(2.0));
+        assert_eq!(hires.steps, Some(15));
+        assert_eq!(hires.denoising_strength, Some(0.5));
+
+        let mut tiling = VaeTilingConfig {
+            enabled: false,
+            tile_size_w: Some(512),
+            ..Default::default()
+        };
+        let tiling_patch = VaeTilingConfig {
+            enabled: true,
+            tile_size_h: Some(256),
+            ..Default::default()
+        };
+        tiling.merge_from(&tiling_patch);
+        assert!(tiling.enabled);
+        assert_eq!(tiling.tile_size_w, Some(512));
+        assert_eq!(tiling.tile_size_h, Some(256));
     }
 }
