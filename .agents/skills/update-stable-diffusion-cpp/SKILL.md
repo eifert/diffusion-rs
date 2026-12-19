@@ -43,10 +43,13 @@ Follow this procedure when pulling up `sys/stable-diffusion.cpp` to the latest u
    ```powershell
    git -C sys/stable-diffusion.cpp rebase origin/master
    ```
-3. If rebase conflicts occur:
-   - Inspect each conflict carefully and preserve the intent of the local commits.
-   - Only skip/drop a local commit if upstream has completely subsumed it.
-   - Continue with `git -C sys/stable-diffusion.cpp rebase --continue` until the rebase finishes cleanly.
+3. Apply **upstream precedence** while rebasing every local commit (both when resolving conflicts and when auditing commits that replay cleanly):
+   - **Upstream takes precedence**: When an upstream commit already fixes or implements something that a local commit also did, keep the upstream change instead of the local version.
+   - **Partial overlap (adapt)**: If a local commit contains additional changes beyond what upstream fixed, keep upstream's change for the overlapping part, keep only the additional local part, and commit with an adapted commit message that accurately describes only what remains (either commit the staged resolution with the adapted message before continuing with `git -C sys/stable-diffusion.cpp rebase --continue`, or amend/reword the commit afterward).
+   - **Complete supersession (skip)**: If the upstream change completely supersedes a local commit, skip that commit with `git -C sys/stable-diffusion.cpp rebase --skip` (or drop it if it applied without a textual conflict).
+   - **Check non-conflicting commits too**: Even if a local commit replays without conflicts, verify it was not semantically superseded or partially duplicated by upstream; drop or adapt it accordingly.
+   - **Track dispositions**: Record for each original local commit whether it was **rebased** (kept as-is), **adapted** (what upstream covered, what additional local part was kept, and the adapted commit message), or **skipped** (what upstream change completely superseded it).
+   - Continue until `git -C sys/stable-diffusion.cpp rebase` finishes cleanly.
 4. Confirm the rebased commit history sits cleanly on top of `origin/master`:
    ```powershell
    git -C sys/stable-diffusion.cpp log --oneline origin/master..HEAD
@@ -69,7 +72,7 @@ Follow this procedure when pulling up `sys/stable-diffusion.cpp` to the latest u
      ```powershell
      git -C sys/stable-diffusion.cpp/ggml rebase --onto <new_ggml> <old_ggml> HEAD
      ```
-   - If rebase conflicts occur, resolve each conflict carefully while preserving the intent of the local `ggml` commits (only skip/drop a local commit if upstream has completely subsumed it), and continue with `git -C sys/stable-diffusion.cpp/ggml rebase --continue` until the rebase finishes cleanly.
+   - Apply the same **upstream precedence** rules as in step 3: keep upstream's change where it overlaps with a local `ggml` commit; if a local commit contains additional changes beyond upstream's fix, keep only the additional part and commit it with an adapted commit message (before `git -C sys/stable-diffusion.cpp/ggml rebase --continue`, or via amend/reword); if upstream completely supersedes a local commit, skip/drop it (`git -C sys/stable-diffusion.cpp/ggml rebase --skip` or drop if it replayed cleanly). Check non-conflicting commits for semantic overlap too, record each commit's **rebased / adapted / skipped** disposition, and continue until the rebase finishes cleanly.
    - Confirm the rebased `ggml` commit history sits cleanly on top of `<new_ggml>`:
      ```powershell
      git -C sys/stable-diffusion.cpp/ggml log --oneline <new_ggml>..HEAD
@@ -142,8 +145,11 @@ For each new feature, include:
 3. **Notes / Trade-offs**: backwards compatibility, memory/lifetime handling, or interactions with existing options.
 
 End by summarizing:
-- The old and new `origin/master` commits and the rebased local commits in `sys/stable-diffusion.cpp`.
-- The old and new pinned `ggml` commits (`<old_ggml>` -> `<new_ggml>`) and the rebased local commits in `sys/stable-diffusion.cpp/ggml` (when `ggml` was updated).
+- The old and new `origin/master` commits in `sys/stable-diffusion.cpp`, and a breakdown of every local commit's disposition:
+  - **Rebased** (kept as-is)
+  - **Adapted** (what upstream covered, what additional local part was retained, and the adapted commit message)
+  - **Skipped** (completely superseded by upstream, noting the superseding upstream change)
+- When `ggml` was updated, the old and new pinned `ggml` commits (`<old_ggml>` -> `<new_ggml>`) and the same **rebased / adapted / skipped** breakdown for local commits in `sys/stable-diffusion.cpp/ggml`.
 - Any Rust binding, enum, or option-key breakages fixed.
 - The `--release --features hipblas` build and `cargo test --lib` results.
 - The proposal for new public features, option keys, and enum variants, asking which ones the user wants implemented.
