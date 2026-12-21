@@ -217,6 +217,19 @@ impl DiffusionContext {
         Ok(unsafe { sys::sd_ctx_get_video_frame_count(self.ptr, opt_ptr, frames) })
     }
 
+    /// Load the configured generation components into the cache without running inference.
+    ///
+    /// Weight placement follows `eager_load` and the memory budgets.
+    /// Returns an invalid-argument error for a `run_once` context.
+    pub fn preload_models(&mut self) -> Result<(), DiffusionError> {
+        let status = unsafe { sys::sd_ctx_preload_models(self.ptr) };
+        if status == sys::sd_status_t::SD_STATUS_OK {
+            Ok(())
+        } else {
+            Err(status_error(status, "preload models"))
+        }
+    }
+
     /// Unload cached model components and clear idle backend buffer caches.
     pub fn unload_models(&mut self) -> Result<(), DiffusionError> {
         let dgl_ctx = unsafe { sys::sd_ctx_get_dgl_ctx(self.ptr) };

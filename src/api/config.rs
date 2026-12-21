@@ -160,6 +160,10 @@ pub struct ModelConfig {
     /// Enable SageAttention (`sage_attn`).
     pub sage_attn: Option<bool>,
     /// Attention backend/type spec (`attn_type`).
+    ///
+    /// Accepts `auto`, `flash`, `sage`, `sage1`, `sage2`, `sage2++`, `sage3`, `int8` (`i8`),
+    /// `sol`, `spark`, `off`, or module assignments such as `auto,diffusion=sol`.
+    /// All sage modes, `int8`, `sol`, and `spark` are diffusion-only.
     pub attn_type: Option<String>,
     /// Attention scale (`attn_scale`).
     pub attn_scale: Option<f32>,
