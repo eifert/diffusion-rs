@@ -32,6 +32,23 @@ let (config, mut model_config) = PresetBuilder::default()
 gen_img(&config, &mut model_config).unwrap();
 ```
 
+## DGL Scripts
+
+Advanced and DGL-only workflows (such as Kandinsky ImageSR 2.0) run through [`DglContext`](src/api/dgl.rs):
+
+```rust no_run
+use diffusion_rs::api::{DglContext, DglInput, dgl_check};
+
+dgl_check(script, true)?;
+let mut dgl = DglContext::new()?;
+let result = dgl.run(script, &[DglInput::image("input", img)])?;
+```
+
+See the upstream `stable-diffusion.cpp` DGL documentation and templates (also included under `sys/stable-diffusion.cpp/`):
+
+- [DGL guide](https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/dgl/README.md)
+- [DGL templates](https://github.com/leejet/stable-diffusion.cpp/tree/master/dgl-templates) (including [Kandinsky ImageSR 2.0](https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/kandinsky_imagesr.md))
+
 ## Troubleshooting
 
 * Something other than Windows/Linux isn't working!

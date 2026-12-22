@@ -233,6 +233,12 @@ unsafe fn decode_dgl_value(val: *const sys::sd_dgl_value_t) -> DglValue {
 }
 
 /// Owned DGL execution context (`sd_dgl_ctx_t`).
+///
+/// For the DGL language reference, built-ins, and ready-to-run templates (such as
+/// Kandinsky ImageSR 2.0), see the upstream `stable-diffusion.cpp` docs:
+/// - <https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/dgl/README.md>
+/// - <https://github.com/leejet/stable-diffusion.cpp/tree/master/dgl-templates>
+/// - <https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/kandinsky_imagesr.md>
 #[derive(Debug)]
 pub struct DglContext {
     ptr: *mut sys::sd_dgl_ctx_t,
