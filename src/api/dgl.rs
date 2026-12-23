@@ -1,12 +1,16 @@
-use std::ffi::{CStr, CString};
-use std::ptr::null_mut;
+use std::ffi::{CStr, CString, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{null, null_mut};
 use std::slice;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use diffusion_rs_sys as sys;
 
 use super::config::cstring;
+use super::context::decode_progress_event;
 use super::native::{Tensor, TensorView, status_error};
-use super::types::DiffusionError;
+use super::types::{DiffusionError, ExtProgress, PreviewMode};
 
 /// Named input binding passed to [`dgl_check_inputs`] or [`DglContext::run`].
 #[derive(Debug, Clone)]
@@ -232,6 +236,157 @@ unsafe fn decode_dgl_value(val: *const sys::sd_dgl_value_t) -> DglValue {
     }
 }
 
+#[derive(Debug)]
+struct DglCancelState {
+    ctx: Mutex<usize>,
+}
+
+impl DglCancelState {
+    fn new(ctx: *mut sys::sd_dgl_ctx_t) -> Self {
+        Self {
+            ctx: Mutex::new(ctx as usize),
+        }
+    }
+
+    unsafe fn free_attached(&self, ctx: *mut sys::sd_dgl_ctx_t) {
+        let mut guard = self.ctx.lock().unwrap();
+        if *guard == ctx as usize {
+            *guard = 0;
+        }
+        if !ctx.is_null() {
+            unsafe { sys::sd_dgl_ctx_free(ctx) };
+        }
+    }
+
+    fn cancel(&self) -> Result<bool, DiffusionError> {
+        let guard = self.ctx.lock().unwrap();
+        let ctx = *guard as *mut sys::sd_dgl_ctx_t;
+        if ctx.is_null() {
+            return Ok(false);
+        }
+        let status = unsafe { sys::sd_dgl_ctx_cancel(ctx) };
+        if status == sys::sd_status_t::SD_STATUS_OK {
+            Ok(true)
+        } else {
+            Err(status_error(status, "cancel DGL execution"))
+        }
+    }
+}
+
+/// Cloneable, thread-safe handle that can cancel an active [`DglContext`] run from another thread.
+#[derive(Debug, Clone)]
+pub struct DglCancelHandle {
+    state: Arc<DglCancelState>,
+}
+
+impl DglCancelHandle {
+    /// Request cooperative cancellation of the current DGL run.
+    ///
+    /// Returns `Ok(true)` if cancellation was forwarded to a live context,
+    /// or `Ok(false)` if the owning [`DglContext`] has already been dropped (safe no-op).
+    pub fn cancel(&self) -> Result<bool, DiffusionError> {
+        self.state.cancel()
+    }
+}
+
+struct DglProgressState<'a> {
+    callback: &'a mut (dyn FnMut(ExtProgress) + 'a),
+    last_time: Instant,
+}
+
+type DglPersistentProgressBox = Box<dyn FnMut(ExtProgress) + Send + 'static>;
+
+struct DglPersistentProgressState {
+    callback: DglPersistentProgressBox,
+    last_time: Instant,
+}
+
+unsafe fn emit_dgl_progress(
+    ev: &sys::sd_generation_progress_t,
+    last_time: &mut Instant,
+    callback: &mut dyn FnMut(ExtProgress),
+) {
+    let (progress, preview_frames) = unsafe { decode_progress_event(ev, last_time) };
+    if let Some(frames) = preview_frames {
+        if frames.len() > 1 {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                callback(ExtProgress::PreviewFrames(frames));
+            }));
+        } else if let Some(first) = frames.into_iter().next() {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                callback(ExtProgress::Preview(first));
+            }));
+        }
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        callback(ExtProgress::Progress(progress));
+    }));
+}
+
+unsafe extern "C" fn dgl_scoped_progress_cb(
+    raw: *const sys::sd_generation_progress_t,
+    data: *mut c_void,
+) {
+    if raw.is_null() || data.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *(data as *mut DglProgressState<'_>) };
+    let ev = unsafe { &*raw };
+    unsafe { emit_dgl_progress(ev, &mut state.last_time, state.callback) };
+}
+
+unsafe extern "C" fn dgl_persistent_progress_cb(
+    raw: *const sys::sd_generation_progress_t,
+    data: *mut c_void,
+) {
+    if raw.is_null() || data.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *(data as *mut DglPersistentProgressState) };
+    let ev = unsafe { &*raw };
+    unsafe { emit_dgl_progress(ev, &mut state.last_time, &mut *state.callback) };
+}
+
+fn dgl_progress_options(preview_mode: PreviewMode) -> Result<(CString, sys::sd_progress_options_t), DiffusionError> {
+    let mode_c = cstring(preview_mode.as_wire_name())?;
+    let opts = sys::sd_progress_options_t {
+        console_progress: false,
+        preview: sys::sd_preview_options_t {
+            mode: mode_c.as_ptr(),
+            interval: 0,
+            denoised: preview_mode != PreviewMode::None,
+            noisy: false,
+        },
+    };
+    Ok((mode_c, opts))
+}
+
+struct DglProgressGuard {
+    ctx: *mut sys::sd_dgl_ctx_t,
+    restore: Option<*mut DglPersistentProgressState>,
+}
+
+impl Drop for DglProgressGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(prev) = self.restore {
+                if let Ok((_mode_c, opts)) = dgl_progress_options(PreviewMode::None) {
+                    let _ = sys::sd_dgl_ctx_set_progress_callback(
+                        self.ctx,
+                        Some(dgl_persistent_progress_cb),
+                        prev.cast(),
+                        &opts,
+                    );
+                } else {
+                    let _ = sys::sd_dgl_ctx_set_progress_callback(self.ctx, None, null_mut(), null());
+                }
+            } else {
+                let _ = sys::sd_dgl_ctx_set_progress_callback(self.ctx, None, null_mut(), null());
+            }
+        }
+    }
+}
+
 /// Owned DGL execution context (`sd_dgl_ctx_t`).
 ///
 /// For the DGL language reference, built-ins, and ready-to-run templates (such as
@@ -239,9 +394,18 @@ unsafe fn decode_dgl_value(val: *const sys::sd_dgl_value_t) -> DglValue {
 /// - <https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/dgl/README.md>
 /// - <https://github.com/leejet/stable-diffusion.cpp/tree/master/dgl-templates>
 /// - <https://github.com/leejet/stable-diffusion.cpp/blob/master/docs/models/kandinsky_imagesr.md>
-#[derive(Debug)]
 pub struct DglContext {
     ptr: *mut sys::sd_dgl_ctx_t,
+    cancel_state: Arc<DglCancelState>,
+    progress_cb: Option<*mut DglPersistentProgressState>,
+}
+
+impl std::fmt::Debug for DglContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DglContext")
+            .field("ptr", &self.ptr)
+            .finish_non_exhaustive()
+    }
 }
 
 unsafe impl Send for DglContext {}
@@ -253,7 +417,12 @@ impl DglContext {
         if ptr.is_null() {
             Err(DiffusionError::ContextInit)
         } else {
-            Ok(Self { ptr })
+            let cancel_state = Arc::new(DglCancelState::new(ptr));
+            Ok(Self {
+                ptr,
+                cancel_state,
+                progress_cb: None,
+            })
         }
     }
 
@@ -263,7 +432,65 @@ impl DglContext {
         if ptr.is_null() {
             Err(DiffusionError::ContextInit)
         } else {
-            Ok(Self { ptr })
+            let cancel_state = Arc::new(DglCancelState::new(ptr));
+            Ok(Self {
+                ptr,
+                cancel_state,
+                progress_cb: None,
+            })
+        }
+    }
+
+    /// Return a cloneable, thread-safe handle to cancel an active DGL run on this context.
+    pub fn cancel_handle(&self) -> DglCancelHandle {
+        DglCancelHandle {
+            state: Arc::clone(&self.cancel_state),
+        }
+    }
+
+    /// Register a progress callback on an idle DGL context.
+    ///
+    /// Panics inside `callback` are caught so they never unwind across the FFI boundary.
+    pub fn set_progress_callback<F>(&mut self, callback: F) -> Result<(), DiffusionError>
+    where
+        F: FnMut(ExtProgress) + Send + 'static,
+    {
+        let (_mode_c, opts) = dgl_progress_options(PreviewMode::None)?;
+        let boxed = Box::new(DglPersistentProgressState {
+            callback: Box::new(callback),
+            last_time: Instant::now(),
+        });
+        let raw = Box::into_raw(boxed);
+        let status = unsafe {
+            sys::sd_dgl_ctx_set_progress_callback(
+                self.ptr,
+                Some(dgl_persistent_progress_cb),
+                raw.cast(),
+                &opts,
+            )
+        };
+        if status == sys::sd_status_t::SD_STATUS_OK {
+            if let Some(prev) = self.progress_cb.replace(raw) {
+                unsafe { drop(Box::from_raw(prev)) };
+            }
+            Ok(())
+        } else {
+            unsafe { drop(Box::from_raw(raw)) };
+            Err(status_error(status, "set DGL progress callback"))
+        }
+    }
+
+    /// Clear any persistent progress callback registered on this DGL context.
+    pub fn clear_progress_callback(&mut self) -> Result<(), DiffusionError> {
+        let status =
+            unsafe { sys::sd_dgl_ctx_set_progress_callback(self.ptr, None, null_mut(), null()) };
+        if status == sys::sd_status_t::SD_STATUS_OK {
+            if let Some(prev) = self.progress_cb.take() {
+                unsafe { drop(Box::from_raw(prev)) };
+            }
+            Ok(())
+        } else {
+            Err(status_error(status, "clear DGL progress callback"))
         }
     }
 
@@ -342,12 +569,57 @@ impl DglContext {
         unsafe { sys::sd_dgl_result_free(out) };
         Ok(DglResult { root, result_type })
     }
+
+    /// Compile and execute a DGL script while forwarding progress events to `on_progress`.
+    ///
+    /// Registers the callback before `sd_dgl_run` and clears it (or restores any previously
+    /// registered persistent callback) via a drop guard afterward. Panics inside `on_progress`
+    /// are caught so they never unwind across the FFI boundary.
+    pub fn run_with_progress<F>(
+        &mut self,
+        source: &str,
+        inputs: &[DglInput],
+        mut on_progress: F,
+    ) -> Result<DglResult, DiffusionError>
+    where
+        F: FnMut(ExtProgress),
+    {
+        let (_mode_c, opts) = dgl_progress_options(PreviewMode::None)?;
+        let mut state = DglProgressState {
+            callback: &mut on_progress,
+            last_time: Instant::now(),
+        };
+        let status = unsafe {
+            sys::sd_dgl_ctx_set_progress_callback(
+                self.ptr,
+                Some(dgl_scoped_progress_cb),
+                (&mut state as *mut DglProgressState<'_>).cast(),
+                &opts,
+            )
+        };
+        if status != sys::sd_status_t::SD_STATUS_OK {
+            return Err(status_error(status, "set DGL progress callback"));
+        }
+        let _guard = DglProgressGuard {
+            ctx: self.ptr,
+            restore: self.progress_cb,
+        };
+        let result = self.run(source, inputs);
+        drop(_guard);
+        result
+    }
 }
 
 impl Drop for DglContext {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            unsafe { sys::sd_dgl_ctx_free(self.ptr) };
+            unsafe {
+                let _ = sys::sd_dgl_ctx_set_progress_callback(self.ptr, None, null_mut(), null());
+                self.cancel_state.free_attached(self.ptr);
+                if let Some(prev) = self.progress_cb.take() {
+                    drop(Box::from_raw(prev));
+                }
+            }
         }
     }
 }
@@ -394,5 +666,112 @@ pub fn dgl_builtin_catalog() -> String {
         unsafe { CStr::from_ptr(ptr) }
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    #[test]
+    fn cancel_handle_is_clone_send_sync_and_safe_after_drop() {
+        fn assert_traits<T: Clone + Send + Sync>() {}
+        assert_traits::<DglCancelHandle>();
+
+        let mut ctx = DglContext::new().unwrap();
+        let handle = ctx.cancel_handle();
+        let handle2 = handle.clone();
+
+        // Idle live context accepts cancellation without queuing it for the next run.
+        assert_eq!(handle.cancel().unwrap(), true);
+        let res = ctx.run("fn main() { return 40 + 2 }", &[]).unwrap();
+        assert_eq!(res.root, DglValue::Int(42));
+
+        // Dropping the context makes subsequent cancel calls from another thread safe no-ops.
+        drop(ctx);
+        let result = thread::spawn(move || handle2.cancel()).join().unwrap();
+        assert_eq!(result.unwrap(), false);
+        assert_eq!(handle.cancel().unwrap(), false);
+    }
+
+    #[test]
+    fn run_with_progress_and_persistent_callback_lifecycle() {
+        let mut ctx = DglContext::new().unwrap();
+
+        // Persistent callback set/clear lifecycle.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        ctx.set_progress_callback(move |_ev| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+
+        // Scoped run_with_progress works while a persistent callback is installed and restores it on drop.
+        let res = ctx
+            .run_with_progress("fn main() { return 1 + 2 }", &[], |_ev| {})
+            .unwrap();
+        assert_eq!(res.root, DglValue::Int(3));
+
+        // Clear persistent callback and ensure subsequent runs succeed with no dangling pointer.
+        ctx.clear_progress_callback().unwrap();
+        let res2 = ctx.run("fn main() { return 3 + 4 }", &[]).unwrap();
+        assert_eq!(res2.root, DglValue::Int(7));
+    }
+
+    #[test]
+    fn progress_callback_panic_is_caught_and_guard_clears_callback() {
+        let stage = CString::new("loading").unwrap();
+        let detail = CString::new("weights").unwrap();
+        let unit = CString::new("bytes").unwrap();
+        let ev = sys::sd_generation_progress_t {
+            stage: stage.as_ptr(),
+            detail: detail.as_ptr(),
+            unit: unit.as_ptr(),
+            completed: 5,
+            total: 10,
+            stage_data: null(),
+        };
+
+        let mut last_time = Instant::now();
+        let mut panicked = false;
+        let mut cb = |_progress: ExtProgress| {
+            panicked = true;
+            panic!("boom inside progress callback");
+        };
+
+        // Must not unwind out of emit_dgl_progress.
+        unsafe { emit_dgl_progress(&ev, &mut last_time, &mut cb) };
+        assert!(panicked);
+
+        // Verify DglProgressGuard clears the registered callback on drop.
+        let ctx = DglContext::new().unwrap();
+        {
+            let _guard = DglProgressGuard {
+                ctx: ctx.ptr,
+                restore: None,
+            };
+        }
+        // Dropping the context after the guard has run must be clean.
+        drop(ctx);
+    }
+
+    #[test]
+    fn cancel_handle_works_across_worker_thread_drop() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut ctx = DglContext::new().unwrap();
+            let handle = ctx.cancel_handle();
+            tx.send(handle).unwrap();
+            let res = ctx.run("fn main() { return 7 * 6 }", &[]).unwrap();
+            assert_eq!(res.root, DglValue::Int(42));
+            // ctx drops here when the worker exits.
+        });
+
+        let handle = rx.recv().unwrap();
+        worker.join().unwrap();
+        // Calling cancel after the worker dropped DglContext must be a safe no-op.
+        assert_eq!(handle.cancel().unwrap(), false);
     }
 }

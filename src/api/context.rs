@@ -608,16 +608,10 @@ unsafe fn decode_frames(frames: &sys::sd_progress_frames_t) -> Vec<RgbImage> {
         .collect()
 }
 
-unsafe extern "C" fn generation_progress_cb(
-    raw: *const sys::sd_generation_progress_t,
-    data: *mut c_void,
-) {
-    if raw.is_null() || data.is_null() {
-        return;
-    }
-    let state = unsafe { &mut *(data as *mut ProgressCallbackState) };
-    let ev = unsafe { &*raw };
-
+pub(super) unsafe fn decode_progress_event(
+    raw: &sys::sd_generation_progress_t,
+    last_time: &mut Instant,
+) -> (Progress, Option<Vec<RgbImage>>) {
     let cstr = |p: *const std::ffi::c_char| -> String {
         if p.is_null() {
             String::new()
@@ -626,38 +620,28 @@ unsafe extern "C" fn generation_progress_cb(
         }
     };
 
-    let stage = cstr(ev.stage);
-    let detail = cstr(ev.detail);
-    let unit = cstr(ev.unit);
-    let total = (ev.total > 0).then_some(ev.total);
+    let stage = cstr(raw.stage);
+    let detail = cstr(raw.detail);
+    let unit = cstr(raw.unit);
+    let total = (raw.total > 0).then_some(raw.total);
 
     let now = Instant::now();
-    let fallback_time = (now - state.last_time).as_secs_f32();
-    state.last_time = now;
+    let fallback_time = (now - *last_time).as_secs_f32();
+    *last_time = now;
 
-    let (time, stage_data) = if stage == "sampling" && !ev.stage_data.is_null() {
-        let sp = unsafe { &*(ev.stage_data as *const sys::sd_sampling_progress_t) };
+    let mut preview_frames = None;
+    let (time, stage_data) = if stage == "sampling" && !raw.stage_data.is_null() {
+        let sp = unsafe { &*(raw.stage_data as *const sys::sd_sampling_progress_t) };
         let denoised = unsafe { decode_frames(&sp.denoised) };
         let noisy = unsafe { decode_frames(&sp.noisy) };
 
-        if let Some(out) = &state.preview_output
-            && let Some(first) = denoised.first().or_else(|| noisy.first())
-        {
-            let _ = first.save(out);
-        }
-        if let Some(ext) = &state.ext_sender {
-            let preview_frames = if !denoised.is_empty() {
-                &denoised
-            } else {
-                &noisy
-            };
-            if !preview_frames.is_empty() {
-                if state.video_preview {
-                    let _ = ext.send(ExtProgress::PreviewFrames(preview_frames.clone()));
-                } else if let Some(first) = preview_frames.first() {
-                    let _ = ext.send(ExtProgress::Preview(first.clone()));
-                }
-            }
+        let frames = if !denoised.is_empty() {
+            denoised.clone()
+        } else {
+            noisy.clone()
+        };
+        if !frames.is_empty() {
+            preview_frames = Some(frames);
         }
 
         (
@@ -669,8 +653,8 @@ unsafe extern "C" fn generation_progress_cb(
                 noisy,
             })),
         )
-    } else if stage == "loading" && !ev.stage_data.is_null() {
-        let lp = unsafe { &*(ev.stage_data as *const sys::sd_loading_progress_t) };
+    } else if stage == "loading" && !raw.stage_data.is_null() {
+        let lp = unsafe { &*(raw.stage_data as *const sys::sd_loading_progress_t) };
         (
             lp.elapsed_seconds,
             Some(ProgressStageData::Loading(LoadingProgress {
@@ -682,15 +666,46 @@ unsafe extern "C" fn generation_progress_cb(
         (fallback_time, None)
     };
 
-    let progress = Progress {
-        stage,
-        detail,
-        unit,
-        completed: ev.completed,
-        total,
-        time,
-        stage_data,
-    };
+    (
+        Progress {
+            stage,
+            detail,
+            unit,
+            completed: raw.completed,
+            total,
+            time,
+            stage_data,
+        },
+        preview_frames,
+    )
+}
+
+unsafe extern "C" fn generation_progress_cb(
+    raw: *const sys::sd_generation_progress_t,
+    data: *mut c_void,
+) {
+    if raw.is_null() || data.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *(data as *mut ProgressCallbackState) };
+    let ev = unsafe { &*raw };
+
+    let (progress, preview_frames) = unsafe { decode_progress_event(ev, &mut state.last_time) };
+
+    if let Some(frames) = &preview_frames {
+        if let Some(out) = &state.preview_output
+            && let Some(first) = frames.first()
+        {
+            let _ = first.save(out);
+        }
+        if let Some(ext) = &state.ext_sender {
+            if state.video_preview {
+                let _ = ext.send(ExtProgress::PreviewFrames(frames.clone()));
+            } else if let Some(first) = frames.first() {
+                let _ = ext.send(ExtProgress::Preview(first.clone()));
+            }
+        }
+    }
 
     if let Some(sender) = &state.sender {
         let _ = sender.send(progress.clone());

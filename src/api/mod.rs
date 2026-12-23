@@ -17,7 +17,10 @@ pub use config::{
     UpscalerConfigBuilder, VideoConfig, VideoConfigBuilder, VideoMedia,
 };
 pub use context::{DiffusionContext, GenerationCancelHandle, gen_img, save_images};
-pub use dgl::{DglContext, DglInput, DglResult, DglValue, dgl_builtin_catalog, dgl_check, dgl_check_inputs};
+pub use dgl::{
+    DglCancelHandle, DglContext, DglInput, DglResult, DglValue, dgl_builtin_catalog, dgl_check,
+    dgl_check_inputs,
+};
 pub use types::{
     AudioBuffer, CacheConfig, ClipSkip, ConfigBuilderError, ControlType, DbCacheParams,
     DbCacheParamsBuilder, DecodedVideo, DeviceInfo, DeviceMemory, DiffusionError, EasyCacheParams,
