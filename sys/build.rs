@@ -87,6 +87,11 @@ fn main() {
         .define("SD_BUILD_SHARED_LIBS", "OFF")
         .define("SD_BUILD_EXAMPLES", "OFF")
         .define("SD_BUILD_SERVER", "OFF")
+        // Upstream's PCH globs every `*.hpp` in SD_LIB_SOURCES into one header,
+        // so touching any `.hpp` when pulling stable-diffusion.cpp invalidates
+        // the PCH and forces a full recompile of `stable-diffusion`. Disabling
+        // it keeps incremental builds scoped to actually affected TUs.
+        .define("SD_BUILD_PCH", "OFF")
         // The web UI lives in an uninitialized git submodule, so the frontend
         // directory exists but is empty. pnpm would then fail with
         // ERR_PNPM_NO_PKG_MANIFEST. The Rust bindings don't need the UI.
